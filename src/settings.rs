@@ -28,6 +28,8 @@ pub struct Settings {
     pub resume: BTreeMap<String, f32>,
     pub remember: bool,
     pub autonext: bool,
+    /// desde un video, anterior y siguiente saltan las fotos
+    pub only_video: bool,
     pub quality: u8, // 0 eficiente, 1 equilibrada, 2 alta, 3 máxima
     pub deband: bool,
     pub hwdec: bool,
@@ -76,6 +78,7 @@ impl Default for Settings {
             resume: Default::default(),
             remember: true,
             autonext: true,
+            only_video: true,
             quality: 2,
             deband: true,
             hwdec: true,

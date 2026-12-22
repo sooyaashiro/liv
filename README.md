@@ -15,7 +15,7 @@
 - **Galería de toda la PC.** Explora los discos, guarda un índice y la siguiente vez abre al instante. Muro de fotos, momentos por mes, álbumes automáticos y carpetas; ordenar, agrupar y buscar («marzo 2024»).
 - **Reproductor de video y audio** sobre [libmpv](https://mpv.io): casi cualquier formato, decodificación por la gráfica, HDR, subtítulos, pistas de audio, ecualizador, repetición A–B, cuadro a cuadro y ventana flotante.
 - **Muchos formatos de imagen:** JPEG, PNG, WebP, HEIC, AVIF, JPEG XL, TIFF, PSD, SVG, RAW de cámara y más. Algunos dependen de los códecs instalados en Windows.
-- **Editor:** dibujar y anotar (lápiz, pluma, marcador, pincel, formas y texto), recortar con 22 proporciones, enderezar, girar, mejora automática, luz, color, nitidez, viñeta y once filtros. Guarda una copia o reemplaza el original, que va a la papelera.
+- **Editor:** dibujar y anotar (lápiz, pluma, marcador, pincel, 18 formas y texto), recortar con 22 proporciones, enderezar, girar, mejora automática, luz, color, nitidez, viñeta y once filtros. Guarda una copia o reemplaza el original, que va a la papelera.
 - **Examinar texto:** lee lo escrito en una foto con el reconocedor de Windows, sin enviarla a ningún sitio, para seleccionarlo y copiarlo. Los idiomas son los que estén instalados en Windows.
 - **Aspecto:** claro, u oscuro con fondo de cristal; color, tono e intensidad a elegir.
 
@@ -57,8 +57,10 @@ Las pruebas se pasan con `.\compilar.ps1 test`.
 | `←` `→` | Anterior y siguiente · ±5 s en video |
 | `Espacio` | Presentación · reproducir o pausar |
 | `E` | Editar la foto |
+| `D` | Dibujar sobre la foto |
 | `T` | Examinar el texto de la foto |
 | Arrastrar desde el visor | Llevar una copia de la foto o el video a otro programa |
+| `O` | En un video: pasar solo por videos o también por fotos |
 | `F` | Pantalla completa |
 | Clic fuera de la foto, `Esc` | Volver un paso atrás |
 | `L` · `I` · `Supr` | Favorito · detalles · papelera |

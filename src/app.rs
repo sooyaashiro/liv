@@ -2378,6 +2378,8 @@ impl App {
         toggle(ui, &th, r, Id::unique("rem"), &mut self.set.remember);
         let r = row(ui, "Pasar al siguiente al terminar", "");
         toggle(ui, &th, r, Id::unique("aut"), &mut self.set.autonext);
+        let r = row(ui, "Solo videos al ver videos", "Anterior y siguiente se saltan las fotos");
+        toggle(ui, &th, r, Id::unique("svi"), &mut self.set.only_video);
         head(ui, "Atajos");
         for (a, b) in [
             ("Clic · Intro", "Abrir"),
@@ -2403,7 +2405,9 @@ impl App {
             ("V · B", "Cambiar subtítulo · pista de audio"),
             ("R · H", "Girar · voltear"),
             ("E", "Editar la foto"),
+            ("D", "Dibujar sobre la foto"),
             ("T", "Examinar el texto de la foto"),
+            ("O", "En un video: pasar solo por videos o también por fotos"),
             ("Arrastrar", "Llevar la foto o el video a otro programa"),
             ("I", "Detalles"),
         ] {

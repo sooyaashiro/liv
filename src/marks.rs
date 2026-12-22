@@ -16,7 +16,73 @@ pub enum Kind {
     Arrow,
     Box,
     Oval,
+    Dashed,
+    Double,
+    Check,
+    Cross,
+    Round,
+    Tri,
+    Diamond,
+    Penta,
+    Hexa,
+    Star,
+    Heart,
+    Bubble,
+    Cloud,
+    Bolt,
     Text,
+}
+impl Kind {
+    pub fn is_line(self) -> bool {
+        matches!(self, Kind::Line | Kind::Arrow | Kind::Dashed | Kind::Double)
+    }
+    /// Se hace con dos puntos: de una esquina a la otra.
+    pub fn is_shape(self) -> bool {
+        !matches!(self, Kind::Pencil | Kind::Pen | Kind::Marker | Kind::Brush | Kind::Eraser | Kind::Text)
+    }
+    pub fn closed(self) -> bool {
+        self.is_shape() && !self.is_line() && !matches!(self, Kind::Check | Kind::Cross)
+    }
+}
+
+/// Contorno de una figura dentro de `r`; sirve igual para dibujarla y para saber si la goma la toca.
+fn outline(k: Kind, r: Rect) -> Vec<Vec<Pos2>> {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    // puntos cualesquiera, estirados hasta llenar el recuadro
+    let fit = |p: Vec<(f32, f32)>| -> Vec<Pos2> {
+        let mut b = Rect::NOTHING;
+        p.iter().for_each(|p| b.extend_with(pos2(p.0, p.1)));
+        p.iter().map(|p| pos2(r.left() + (p.0 - b.left()) / b.width() * r.width(), r.top() + (p.1 - b.top()) / b.height() * r.height())).collect()
+    };
+    let ring = |n: usize, f: &dyn Fn(usize) -> f32| fit((0..n).map(|i| { let (s, c) = (i as f32 / n as f32 * TAU - FRAC_PI_2).sin_cos(); (c * f(i), s * f(i)) }).collect());
+    let corner = |c: Pos2, q: f32, a: f32| (0..=8).map(move |i| { let (s, k) = (a + i as f32 / 8.0 * FRAC_PI_2).sin_cos(); pos2(c.x + k * q, c.y + s * q) });
+    let round = |r: Rect, q: f32| -> Vec<Pos2> {
+        let i = r.shrink(q);
+        corner(i.right_bottom(), q, 0.0).chain(corner(i.left_bottom(), q, FRAC_PI_2)).chain(corner(i.left_top(), q, FRAC_PI_2 * 2.0)).chain(corner(i.right_top(), q, FRAC_PI_2 * 3.0)).collect()
+    };
+    let side = r.width().min(r.height());
+    vec![match k {
+        Kind::Check => fit(vec![(0.0, 0.55), (0.35, 1.0), (1.0, 0.0)]),
+        Kind::Cross => return vec![vec![r.left_top(), r.right_bottom()], vec![r.right_top(), r.left_bottom()]],
+        Kind::Round => round(r, side * 0.24),
+        Kind::Tri => fit(vec![(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)]),
+        Kind::Diamond => ring(4, &|_| 1.0),
+        Kind::Penta => ring(5, &|_| 1.0),
+        Kind::Hexa => fit(vec![(0.25, 0.0), (0.75, 0.0), (1.0, 0.5), (0.75, 1.0), (0.25, 1.0), (0.0, 0.5)]),
+        Kind::Star => ring(10, &|i| if i % 2 == 0 { 1.0 } else { 0.42 }),
+        Kind::Heart => fit((0..72).map(|i| { let t = i as f32 / 72.0 * TAU; (t.sin().powi(3) * 16.0, 5.0 * (2.0 * t).cos() + 2.0 * (3.0 * t).cos() + (4.0 * t).cos() - 13.0 * t.cos()) }).collect()),
+        Kind::Cloud => ring(144, &|i| 0.78 + 0.22 * (i as f32 / 144.0 * TAU * 4.0).sin().abs().powf(0.8)),
+        Kind::Bolt => fit(vec![(0.62, 0.0), (0.05, 0.56), (0.45, 0.56), (0.3, 1.0), (0.95, 0.38), (0.54, 0.38), (0.8, 0.0)]),
+        Kind::Bubble => {
+            let b = Rect::from_min_max(r.min, pos2(r.right(), r.top() + r.height() * 0.76));
+            let mut p = round(b, b.width().min(b.height()) * 0.28);
+            // el pico sale del borde de abajo, tras la esquina derecha
+            let x = |t: f32| r.left() + r.width() * t;
+            p.splice(9..9, [pos2(x(0.46), b.bottom()), pos2(x(0.2), r.bottom()), pos2(x(0.28), b.bottom())]);
+            p
+        }
+        _ => vec![],
+    }]
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +174,7 @@ impl Mark {
             let w = self.text_width();
             return Rect::from_min_size(r.min, eframe::egui::vec2(w.max(self.w * 0.6), self.w * (0.2 + 1.22 * n)));
         }
-        r.expand(self.w * if self.kind == Kind::Arrow { 3.2 } else { 1.3 } + 1.0)
+        r.expand(self.w * if matches!(self.kind, Kind::Arrow | Kind::Double) { 3.2 } else { 1.3 } + 1.0)
     }
     fn draw(&self, pm: &mut PixmapMut, t: Transform) {
         let Some(&[x, y, _]) = self.pts.first() else { return };
@@ -160,7 +226,10 @@ impl Mark {
                 }
                 return;
             }
-            Kind::Line => {
+            Kind::Line | Kind::Dashed => {
+                if self.kind == Kind::Dashed {
+                    line.dash = StrokeDash::new(vec![self.w * 2.2, self.w * 2.4], 0.0);
+                }
                 pb.move_to(x, y);
                 pb.line_to(end[0], end[1]);
             }
@@ -186,6 +255,26 @@ impl Mark {
                 }
                 return;
             }
+            Kind::Double => {
+                let (dx, dy) = (end[0] - x, end[1] - y);
+                let l = (dx * dx + dy * dy).sqrt().max(0.01);
+                let (ux, uy) = (dx / l, dy / l);
+                let h = (self.w * 4.2).min(l / 2.0);
+                let mut c = vec![];
+                for (e, s) in [((x, y), 1.0f32), ((end[0], end[1]), -1.0)] {
+                    // cada mitad, de un lado del cuello a la punta y de vuelta
+                    for (a, o) in [(h * 0.8, self.w / 2.0), (h, h * 0.5), (0.0, 0.0), (h, -h * 0.5), (h * 0.8, -self.w / 2.0)] {
+                        c.push((e.0 + s * (ux * a - uy * o), e.1 + s * (uy * a + ux * o)));
+                    }
+                }
+                pb.move_to(c[0].0, c[0].1);
+                c[1..].iter().for_each(|p| pb.line_to(p.0, p.1));
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pm.fill_path(&p, &paint, FillRule::Winding, t, None);
+                }
+                return;
+            }
             Kind::Box => {
                 if let Some(r) = sk {
                     pb.push_rect(r);
@@ -196,9 +285,18 @@ impl Mark {
                     pb.push_oval(r);
                 }
             }
+            k => {
+                for l in outline(k, bx) {
+                    pb.move_to(l[0].x, l[0].y);
+                    l[1..].iter().for_each(|p| pb.line_to(p.x, p.y));
+                    if k.closed() {
+                        pb.close();
+                    }
+                }
+            }
         }
         let Some(p) = pb.finish() else { return };
-        let solid = (self.fill && matches!(self.kind, Kind::Box | Kind::Oval)) || (self.pts.len() == 1 && matches!(self.kind, Kind::Pencil | Kind::Marker));
+        let solid = (self.fill && self.kind.closed()) || (self.pts.len() == 1 && matches!(self.kind, Kind::Pencil | Kind::Marker));
         if solid {
             pm.fill_path(&p, &paint, FillRule::Winding, t, None);
         } else {
@@ -228,6 +326,16 @@ impl Mark {
                     (0..=40).map(|i| { let (s, c) = (i as f32 / 40.0 * std::f32::consts::TAU).sin_cos(); r.center() + eframe::egui::vec2(c * r.width() / 2.0, s * r.height() / 2.0) }).collect()
                 };
                 near(&l)
+            }
+            k if k.is_shape() && !k.is_line() => {
+                let r = Rect::from_two_pos(p[0], *p.last().unwrap());
+                (self.fill && k.closed() && r.shrink2(r.size() * 0.15).contains(q))
+                    || outline(k, r).into_iter().any(|mut l| {
+                        if k.closed() {
+                            l.push(l[0]);
+                        }
+                        near(&l)
+                    })
             }
             _ => near(&p),
         }
@@ -289,6 +397,22 @@ mod tests {
             assert!(i.pixels().iter().any(|c| c.a() == 255), "{k:?} vacío");
             assert!(m.touches(pos2(zig[0][0], zig[0][1]), 2.0, &ID), "{k:?} no se borra");
             assert!(!m.touches(pos2(100.0, 98.0), 2.0, &ID));
+        }
+        use Kind::*;
+        for k in [Round, Tri, Diamond, Penta, Hexa, Star, Heart, Bubble, Cloud, Bolt, Check, Cross, Dashed, Double] {
+            let m = mark(k, &[[40.0, 20.0, 1.0], [160.0, 85.0, 1.0]]);
+            let i = layer(&[m.clone()], &ID, Rect::from_min_size(Pos2::ZERO, eframe::egui::vec2(200.0, 100.0)), 1.0);
+            // la goma toca justo donde hay tinta, y nada se sale de la zona declarada
+            let b = m.bounds();
+            let (mut ink, mut hit) = (0, 0);
+            for (n, c) in i.pixels().iter().enumerate().filter(|c| c.1.a() > 200) {
+                let q = pos2((n % 200) as f32 + 0.5, (n / 200) as f32 + 0.5);
+                assert!(b.contains(q), "{k:?} fuera de su zona en {q:?}");
+                ink += 1;
+                hit += m.touches(q, 3.0, &ID) as i32;
+            }
+            assert!(ink > 300 && hit * 10 >= ink * (if k == Double { 7 } else { 9 }), "{k:?}: {hit} de {ink}");
+            assert!(!m.touches(pos2(5.0, 95.0), 2.0, &ID));
         }
         for k in [Kind::Box, Kind::Oval] {
             let m = mark(k, &[[20.0, 20.0, 1.0], [180.0, 80.0, 1.0]]);

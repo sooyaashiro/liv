@@ -172,6 +172,8 @@ pub struct Viewer {
     pub edit: Option<Box<crate::editor::Editor>>,
     /// texto leído en la foto, mientras ese modo está abierto
     pub reading: Option<Reading>,
+    /// posiciones de los videos en la lista, y el largo con que se calcularon
+    films: (usize, Vec<u32>),
 }
 
 impl Viewer {
@@ -218,6 +220,7 @@ impl Viewer {
             out: false,
             out_at: now,
             reading: None,
+            films: (usize::MAX, vec![]),
             edit: None,
             asked: Some(std::time::Instant::now()),
         }
@@ -244,6 +247,22 @@ impl Viewer {
         self.idx = (self.idx - before).min(self.paths.len() - 1);
         self.reset_photo();
         true
+    }
+    fn films(&mut self) -> &[u32] {
+        if self.films.0 != self.paths.len() {
+            self.films = (self.paths.len(), (0..self.paths.len() as u32).filter(|i| film(&self.paths[*i as usize])).collect());
+        }
+        &self.films.1
+    }
+    /// El de al lado. Con `only`, desde un video se salta todo lo que no lo sea.
+    fn beside(&mut self, d: i64, only: bool) -> Option<usize> {
+        let (i, n) = (self.idx, self.paths.len());
+        if only && film(self.path()) {
+            let f = self.films();
+            let at = f.partition_point(|x| (*x as usize) < i) as i64 + d;
+            return usize::try_from(at).ok().and_then(|k| f.get(k)).map(|x| *x as usize);
+        }
+        usize::try_from(i as i64 + d).ok().filter(|k| *k < n)
     }
     pub fn toggle_text(&mut self, ctx: &Context) {
         if motor(self.path()) {
@@ -319,6 +338,9 @@ pub fn motor(p: &str) -> bool {
 }
 pub fn editable(p: &str) -> bool {
     !motor(p)
+}
+fn film(p: &str) -> bool {
+    motor(p) && !is_gif(p)
 }
 fn is_gif(p: &str) -> bool {
     kind_of(p) == Some(Kind::Photo)
@@ -448,18 +470,21 @@ impl App {
     }
 
     fn step(&mut self, v: &mut Viewer, d: i64, now: f64) {
-        let n = v.idx as i64 + d;
-        if n < 0 || n >= v.paths.len() as i64 {
+        let to = if d.abs() == 1 { v.beside(d, self.set.only_video) } else { usize::try_from(v.idx as i64 + d).ok().filter(|k| *k < v.paths.len()) };
+        let Some(n) = to else {
             v.slide = None;
+            if self.set.only_video && film(v.path()) && v.films().len() < v.paths.len() {
+                v.say(ic::VIDEO, if d > 0 { "No hay más videos" } else { "Es el primer video" }, now);
+            }
             return;
-        }
+        };
         if let Some(p) = &mut self.player {
             Self::keep_pos(&mut self.set, v, p);
-            if motor(v.path()) && !motor(&v.paths[n as usize]) {
+            if motor(v.path()) && !motor(&v.paths[n]) {
                 p.stop();
             }
         }
-        v.idx = n as usize;
+        v.idx = n;
         v.need_load = true;
         v.asked = Some(std::time::Instant::now());
         v.ended = false;
@@ -944,7 +969,7 @@ impl App {
         if ready {
             if let Some(a) = v.asked.take() {
                 crate::model::anota(&format!("video listo en {} ms", a.elapsed().as_millis()));
-                let near = [v.idx + 1, v.idx.wrapping_sub(1)].iter().filter_map(|&i| v.paths.get(i)).filter(|p| motor(p)).cloned().collect();
+                let near = [1, -1].iter().filter_map(|d| v.beside(*d, self.set.only_video).map(|i| v.paths[i].clone())).filter(|p| motor(p)).collect();
                 warm(near);
             }
         }
@@ -1014,7 +1039,7 @@ impl App {
         if p.b("eof-reached") && p.loaded && !v.ended && !is_gif(path) && !v.need_load {
             v.ended = true;
             self.set.resume.remove(path);
-            let next = v.paths.get(v.idx + 1).map_or(false, |n| motor(n) && !is_gif(n));
+            let next = v.beside(1, self.set.only_video).map_or(false, |n| film(&v.paths[n]));
             if self.set.autonext && next {
                 self.step(v, 1, now);
             }
@@ -1032,6 +1057,12 @@ impl App {
         let ps = p.b("pause");
         p.mpv.set("pause", if ps { "no" } else { "yes" });
         v.say(if ps { ic::PLAY_FILL } else { ic::PAUSE_FILL }, "", now);
+    }
+
+    fn toggle_only(&mut self, v: &mut Viewer, now: f64) {
+        self.set.only_video = !self.set.only_video;
+        self.set.save();
+        v.say(ic::VIDEO, if self.set.only_video { "Solo videos" } else { "Videos y fotos" }, now);
     }
 
     fn volume(&mut self, v: &mut Viewer, d: f32, now: f64) {
@@ -1093,7 +1124,12 @@ impl App {
         lx += label(ui.painter(), pos2(lx, y), split_path(path).1, semi(14.0), th.text, w * 0.62) + 12.0;
         let mut chips = vec![];
         if v.paths.len() > 1 {
-            chips.push(format!("{} / {}", miles(v.idx + 1), miles(v.paths.len())));
+            let (i, n) = (v.idx as u32, v.films().len());
+            if self.set.only_video && film(path) && n < v.paths.len() {
+                chips.push(format!("Video {} / {}", miles(v.films().partition_point(|x| *x < i) + 1), miles(n)));
+            } else {
+                chips.push(format!("{} / {}", miles(v.idx + 1), miles(v.paths.len())));
+            }
         }
         if mot {
             if let Some(p) = self.player.as_ref().filter(|p| p.loaded) {
@@ -1211,6 +1247,9 @@ impl App {
             };
             if ibtn(&mut u, th, nb(38.0), "ed", ic::EDIT, "Editar (E)", o).clicked() {
                 self.start_edit(&ctx, v);
+            }
+            if ibtn(&mut u, th, nb(38.0), "di", ic::DRAW, "Dibujar (D)", o).clicked() {
+                self.start_draw(&ctx, v);
             }
             if ibtn(&mut u, th, nb(38.0), "tx", ic::TEXT, "Examinar texto (T)", o).clicked() {
                 v.toggle_text(&ctx);
@@ -1488,11 +1527,19 @@ impl App {
         x += pl + 8.0;
         let mut jump = 0i64;
         for (id, ico, tip, d) in [("pr", ic::PREV, "Anterior (Re Pág)", -1i64), ("nx", ic::NEXT, "Siguiente (Av Pág)", 1)] {
-            let ok = v.idx as i64 + d >= 0 && v.idx as i64 + d < v.paths.len() as i64;
+            let ok = v.beside(d, self.set.only_video).is_some();
             if ibtn(ui, th, b(x, 38.0), id, ico, tip, Btn { off: !ok, ..o }).clicked() {
                 jump = d;
             }
             x += 38.0;
+        }
+        // sólo hace falta si hay fotos mezcladas
+        if r.width() > 700.0 && film(path) && v.films().len() < v.paths.len() {
+            let on = self.set.only_video;
+            if ibtn(ui, th, b(x, 38.0), "sv", ic::VIDEO, if on { "Solo videos: anterior y siguiente se saltan las fotos (O)" } else { "Videos y fotos, en su orden. Pulsa para ver solo videos (O)" }, Btn { active: on, ..o }).clicked() {
+                self.toggle_only(v, now);
+            }
+            x += 42.0;
         }
         if !small {
             for (id, ico, tip, d) in [("b10", ic::BACK10, "Retroceder 10 s (J)", "-10"), ("f30", ic::FWD30, "Avanzar 30 s", "30")] {
@@ -1887,6 +1934,7 @@ impl App {
         }
         title(ui, th, "Al terminar y al volver");
         trow(ui, th, "Pasar al siguiente video", &mut self.set.autonext);
+        trow(ui, th, "Solo videos, sin las fotos (O)", &mut self.set.only_video);
         trow(ui, th, "Continuar donde lo dejé", &mut self.set.remember);
         title(ui, th, "Cuadro a cuadro");
         if brow(ui, th, "fr1", ic::RIGHT, "Avanzar un cuadro (.)") {
@@ -1976,6 +2024,9 @@ impl App {
             if k(Key::T) {
                 v.toggle_text(&ctx);
             }
+            if k(Key::D) {
+                return self.start_draw(&ctx, v);
+            }
             if k(Key::E) {
                 return self.start_edit(&ctx, v);
             }
@@ -2024,6 +2075,9 @@ impl App {
         }
         if k(Key::ArrowDown) {
             self.volume(v, -5.0, now);
+        }
+        if k(Key::O) {
+            self.toggle_only(v, now);
         }
         if k(Key::P) {
             self.toggle_pip(&ctx, v);

@@ -214,6 +214,14 @@ impl App {
         v.edit = Some(Box::new(Editor::new(ctx, &path, flip, rot)));
     }
 
+    /// Abre el editor directamente en «Dibujar».
+    pub fn start_draw(&mut self, ctx: &Context, v: &mut Viewer) {
+        self.start_edit(ctx, v);
+        if let Some(e) = &mut v.edit {
+            e.tab = 3;
+        }
+    }
+
     /// Devuelve la ruta guardada y si sustituyó a la original.
     pub fn editor_ui(&mut self, ui: &mut Ui, e: &mut Editor, full: Rect, mini: Option<TextureHandle>, now: f64) -> Option<(String, bool)> {
         let ctx = ui.ctx().clone();
@@ -795,15 +803,29 @@ struct Layer {
 }
 
 const COLORS: [u32; 16] = [0x111014, 0xffffff, 0x8a8794, 0xe5383b, 0xff7a1a, 0xffd21f, 0x8ac926, 0x1f9d6b, 0x18b8c9, 0x2f7fd6, 0x2b3a8f, 0x7c5ce0, 0xb79cf2, 0xe056b8, 0xffb3c7, 0x7a4a2b];
-const TOOLS: [(Pen, &str, &str); 10] = [
+const TOOLS: [(Pen, &str, &str); 24] = [
     (Pen::Pencil, "Lápiz", "Trazo parejo y fino"),
     (Pen::Pen, "Pluma", "Más fino cuanto más rápido"),
     (Pen::Marker, "Marcador", "Resalta y deja ver lo de abajo"),
     (Pen::Brush, "Pincel", "Puntas afinadas"),
-    (Pen::Line, "Línea", "Mayús: cada 45°"),
-    (Pen::Arrow, "Flecha", "Mayús: cada 45°"),
-    (Pen::Box, "Rectángulo", "Mayús: cuadrado"),
-    (Pen::Oval, "Óvalo", "Mayús: círculo"),
+    (Pen::Line, "Línea", "Línea · Mayús: cada 45°"),
+    (Pen::Dashed, "Punteada", "Línea punteada · Mayús: cada 45°"),
+    (Pen::Arrow, "Flecha", "Flecha · Mayús: cada 45°"),
+    (Pen::Double, "Flecha doble", "Flecha doble · Mayús: cada 45°"),
+    (Pen::Check, "Visto", "Visto bueno"),
+    (Pen::Cross, "Equis", "Equis"),
+    (Pen::Box, "Rectángulo", "Rectángulo · Mayús: cuadrado"),
+    (Pen::Round, "Redondeado", "Rectángulo redondeado"),
+    (Pen::Oval, "Óvalo", "Óvalo · Mayús: círculo"),
+    (Pen::Tri, "Triángulo", "Triángulo"),
+    (Pen::Diamond, "Rombo", "Rombo"),
+    (Pen::Penta, "Pentágono", "Pentágono"),
+    (Pen::Hexa, "Hexágono", "Hexágono"),
+    (Pen::Star, "Estrella", "Estrella"),
+    (Pen::Heart, "Corazón", "Corazón"),
+    (Pen::Bubble, "Globo", "Globo de diálogo"),
+    (Pen::Cloud, "Nube", "Nube"),
+    (Pen::Bolt, "Rayo", "Rayo"),
     (Pen::Text, "Texto", "Pulsa en la foto y escribe; arrastra un texto para moverlo"),
     (Pen::Eraser, "Borrador", "Quita los trazos que toca"),
 ];
@@ -813,7 +835,7 @@ pub struct Ink {
     pub typing: Option<Mark>,
     tool: usize,
     /// grosor y opacidad de cada herramienta
-    set: [(f32, f32); 10],
+    set: Vec<(f32, f32)>,
     col: Color32,
     /// el marcador lleva su propio color
     hi: Color32,
@@ -876,7 +898,19 @@ impl Ink {
             marks: Default::default(),
             typing: None,
             tool: 0,
-            set: [(5.0, 1.0), (9.0, 1.0), (30.0, 0.4), (22.0, 1.0), (6.0, 1.0), (8.0, 1.0), (6.0, 1.0), (6.0, 1.0), (50.0, 1.0), (24.0, 1.0)],
+            set: TOOLS
+                .iter()
+                .map(|t| match t.0 {
+                    Pen::Pencil => (5.0, 1.0),
+                    Pen::Pen => (9.0, 1.0),
+                    Pen::Marker => (30.0, 0.4),
+                    Pen::Brush => (22.0, 1.0),
+                    Pen::Arrow | Pen::Double | Pen::Check | Pen::Cross => (8.0, 1.0),
+                    Pen::Text => (50.0, 1.0),
+                    Pen::Eraser => (24.0, 1.0),
+                    _ => (6.0, 1.0),
+                })
+                .collect(),
             col: Color32::from_rgb(0xe5, 0x38, 0x3b),
             hi: Color32::from_rgb(0xff, 0xd2, 0x1f),
             fill: false,
@@ -1000,11 +1034,11 @@ impl Ink {
                 }
             } else if let Some(m) = &mut self.live {
                 match kind {
-                    Pen::Line | Pen::Arrow | Pen::Box | Pen::Oval => {
+                    k if k.is_shape() => {
                         if let Some(p) = at {
                             let a = pos2(m.pts[0][0], m.pts[0][1]);
                             let mut d = v.from(p) - a;
-                            if shift && matches!(kind, Pen::Box | Pen::Oval) {
+                            if shift && !kind.is_line() {
                                 let l = d.x.abs().max(d.y.abs());
                                 d = vec2(l * d.x.signum(), l * d.y.signum());
                             } else if shift {
@@ -1034,7 +1068,7 @@ impl Ink {
         }
         if up || !held {
             if let Some(m) = self.live.take() {
-                let shape = matches!(m.kind, Pen::Line | Pen::Arrow | Pen::Box | Pen::Oval);
+                let shape = m.kind.is_shape();
                 let long = m.pts.last().map_or(0.0, |p| ((p[0] - m.pts[0][0]).powi(2) + (p[1] - m.pts[0][1]).powi(2)).sqrt()) * v.s;
                 if !shape || (m.pts.len() > 1 && long > 4.0) {
                     self.push(m);
@@ -1127,13 +1161,14 @@ impl Ink {
         if self.samples_for != Some(key) {
             self.samples_for = Some(key);
             let id = Aff([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-            self.samples = TOOLS[..8].iter().map(|(k, ..)| {
+            self.samples = TOOLS[..22].iter().map(|(k, ..)| {
                 let pts = match k {
-                    Pen::Line | Pen::Arrow => vec![[8.0, 25.0, 1.0], [48.0, 7.0, 1.0]],
-                    Pen::Box | Pen::Oval => vec![[11.0, 6.0, 1.0], [45.0, 26.0, 1.0]],
+                    k if k.is_line() => vec![[16.0, 25.0, 1.0], [40.0, 7.0, 1.0]],
+                    Pen::Box | Pen::Oval | Pen::Round | Pen::Bubble | Pen::Cloud => vec![[15.0, 6.5, 1.0], [41.0, 25.5, 1.0]],
+                    k if k.is_shape() => vec![[17.5, 5.5, 1.0], [38.5, 26.5, 1.0]],
                     _ => (0..=20).map(|i| { let t = i as f32 / 20.0; [7.0 + 42.0 * t, 16.0 - (t * 6.6).sin() * 7.0 * (1.0 - t * 0.25), 1.25 - (t * std::f32::consts::PI).sin() * 0.55] }).collect(),
                 };
-                let w = match k { Pen::Pencil => 2.2, Pen::Pen => 4.0, Pen::Marker => 11.0, Pen::Brush => 8.5, Pen::Arrow => 2.6, _ => 2.4 };
+                let w = match k { Pen::Pencil => 2.2, Pen::Pen => 4.0, Pen::Marker => 11.0, Pen::Brush => 8.5, Pen::Arrow | Pen::Double => 2.2, _ => 2.0 };
                 let m = Mark { kind: *k, pts, col: if *k == Pen::Marker { self.hi } else { self.col }, op: if *k == Pen::Marker { 0.6 } else { 1.0 }, w, fill: false, text: String::new(), to_src: id };
                 ctx.load_texture("muestra", marks::layer(&[m], &id, Rect::from_min_size(Pos2::ZERO, vec2(56.0, 32.0)), 2.0 * ctx.pixels_per_point()), TextureOptions::LINEAR)
             }).collect();
@@ -1141,22 +1176,26 @@ impl Ink {
         let gap = 7.0;
         let full = ui.available_width();
         let mut pick = None;
-        for (name, a, b) in [("Trazos", 0, 4), ("Formas", 4, 8), ("", 8, 10)] {
+        for (name, a, b) in [("Trazos", 0usize, 4usize), ("Formas", 4, 22), ("", 22, 24)] {
             if name.is_empty() { ui.add_space(gap); } else { title(ui, th, name); }
-            let n = (b - a) as f32;
+            let cols = (b - a).min(6);
+            let n = cols as f32;
             let w = (full - gap * (n - 1.0)) / n;
-            let h = if n > 2.0 { 62.0 } else { 40.0 };
-            let (r, _) = ui.allocate_exact_size(vec2(full, h), Sense::hover());
+            let h = if cols == 4 { 62.0 } else { 38.0 };
+            let lines = (b - a).div_ceil(cols) as f32;
+            let (r, _) = ui.allocate_exact_size(vec2(full, lines * (h + gap) - gap), Sense::hover());
             for i in a..b {
-                let q = Rect::from_min_size(pos2(r.left() + (i - a) as f32 * (w + gap), r.top()), vec2(w, h));
+                let q = Rect::from_min_size(r.min + vec2(((i - a) % cols) as f32 * (w + gap), ((i - a) / cols) as f32 * (h + gap)), vec2(w, h));
                 let rs = ui.interact(q, Id::unique(("ed-pluma", i)), Sense::click()).on_hover_text(TOOLS[i].2);
                 let on = self.tool == i;
                 let p = ui.painter();
                 p.rect(q, 11.0, if on { th.soft } else { th.hover }, Stroke::new(if on { 1.8 } else { 1.0 }, if on || rs.hovered() { th.accent } else { th.line }), StrokeKind::Inside);
                 let c = if on { th.accent } else { th.text };
                 if let Some(t) = self.samples.get(i) {
-                    p.image(t.id(), Rect::from_center_size(pos2(q.center().x, q.top() + 24.0), vec2(56.0, 32.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    p.text(pos2(q.center().x, q.bottom() - 12.0), Align2::CENTER_CENTER, TOOLS[i].1, if on { semi(11.0) } else { reg(11.0) }, c);
+                    p.image(t.id(), Rect::from_center_size(pos2(q.center().x, q.top() + if cols == 4 { 24.0 } else { h / 2.0 }), vec2(56.0, 32.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    if cols == 4 {
+                        p.text(pos2(q.center().x, q.bottom() - 12.0), Align2::CENTER_CENTER, TOOLS[i].1, if on { semi(11.0) } else { reg(11.0) }, c);
+                    }
                 } else {
                     let g = p.layout_no_wrap(TOOLS[i].1.into(), if on { semi(12.5) } else { reg(12.5) }, c);
                     let x = q.center().x - (g.size().x + 24.0) / 2.0;
@@ -1173,21 +1212,6 @@ impl Ink {
             self.tool = i;
         }
         let kind = TOOLS[self.tool].0;
-        title(ui, th, match kind { Pen::Text => "Letra", Pen::Eraser => "Borrador", _ => "Trazo" });
-        let (w, op) = &mut self.set[self.tool];
-        let (lo, hi, def) = match kind { Pen::Text => (14.0, 200.0, 50.0), Pen::Marker | Pen::Brush | Pen::Eraser => (4.0, 120.0, 24.0), _ => (1.0, 60.0, 6.0) };
-        srow(ui, th, if kind == Pen::Text { "Tamaño" } else { "Grosor" }, w, lo, hi, def, |x| format!("{x:.0}"));
-        *w = w.round();
-        if kind != Pen::Eraser {
-            let mut pct = *op * 100.0;
-            srow(ui, th, "Opacidad", &mut pct, 5.0, 100.0, if kind == Pen::Marker { 40.0 } else { 100.0 }, |x| format!("{x:.0} %"));
-            *op = pct.round() / 100.0;
-        }
-        if matches!(kind, Pen::Box | Pen::Oval) {
-            if let Some(i) = crate::viewer::segs(ui, th, "ed-relleno", &["Contorno", "Relleno"], self.fill as usize) {
-                self.fill = i == 1;
-            }
-        }
         let old = self.color();
         if kind != Pen::Eraser {
             title(ui, th, "Color");
@@ -1209,7 +1233,33 @@ impl Ink {
                     c = k;
                 }
             }
+            if c != old {
+                if kind == Pen::Marker { self.hi = c } else { self.col = c }
+            }
+        }
+        if kind == Pen::Eraser {
+            title(ui, th, "Borrador");
+        } else {
             ui.add_space(8.0);
+        }
+        let (w, op) = &mut self.set[self.tool];
+        let (lo, hi, def) = match kind { Pen::Text => (14.0, 200.0, 50.0), Pen::Marker | Pen::Brush | Pen::Eraser => (4.0, 120.0, 24.0), _ => (1.0, 60.0, 6.0) };
+        srow(ui, th, if kind == Pen::Text { "Tamaño" } else { "Grosor" }, w, lo, hi, def, |x| format!("{x:.0}"));
+        *w = w.round();
+        if kind != Pen::Eraser {
+            let mut pct = *op * 100.0;
+            srow(ui, th, "Opacidad", &mut pct, 5.0, 100.0, if kind == Pen::Marker { 40.0 } else { 100.0 }, |x| format!("{x:.0} %"));
+            *op = pct.round() / 100.0;
+        }
+        if kind.closed() {
+            if let Some(i) = crate::viewer::segs(ui, th, "ed-relleno", &["Contorno", "Relleno"], self.fill as usize) {
+                self.fill = i == 1;
+            }
+        }
+        if kind != Pen::Eraser {
+            title(ui, th, "Más tonos");
+            let old = self.color();
+            let mut c = old;
             // todos los tonos: de izquierda a derecha el color, de arriba abajo de claro a oscuro
             let (r, rs) = ui.allocate_exact_size(vec2(full, 58.0), Sense::click_and_drag());
             let tone = |x: f32, y: f32| -> Color32 {

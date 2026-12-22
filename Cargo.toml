@@ -1,6 +1,6 @@
 [package]
 name = "liv"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Galería de fotos y videos ultrarrápida, con reproductor y editor"
 license = "MIT"
