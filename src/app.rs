@@ -1,0 +1,2564 @@
+//! Ventana principal: barra de título, barra lateral, galería, menús y diálogos.
+use crate::layout::{self, Layout, Mode};
+use crate::model::*;
+use crate::scan::{self, Msg, ScanCfg, Scanner};
+use crate::settings::Settings;
+use crate::theme::{self, ic, Theme, *};
+use crate::thumbs::{Learned, Thumbs};
+use crate::viewer::Viewer;
+use crate::{mpv, preview, probe, winutil};
+use eframe::egui::{self, epaint::RectShape, *};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[path = "albums.rs"]
+mod albums;
+use albums::{Card, Sect, SMART};
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Source {
+    All,
+    Photos,
+    Videos,
+    Favs,
+    Recent,
+    /// Un álbum por mes
+    Moments,
+    Month(i32, u32),
+    Albums,
+    /// Álbum automático (posición en SMART)
+    Smart(u8),
+    /// Carpeta con sus subcarpetas como tarjetas; vacío = todos los discos
+    Browse(String),
+    /// Carpeta con todo lo de dentro, mezclado
+    Dir(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Act {
+    Open,
+    Fav,
+    Copy,
+    CopyPath,
+    Reveal,
+    OpenWith,
+    Wallpaper,
+    Trash,
+    HideFolder,
+    GoFolder,
+    /// Ver una carpeta con todo lo de sus subcarpetas
+    Flat,
+    SelectAll,
+    Rescan,
+    Sort(u8),
+    Order(bool),
+    Group(u8),
+    Speed(f32),
+    Slide(f32),
+    CopyFrame,
+    Edit,
+}
+
+pub struct MenuItem {
+    pub ico: &'static str,
+    pub txt: String,
+    pub key: &'static str,
+    pub act: Option<Act>,
+    pub on: bool,
+}
+pub fn mi(ico: &'static str, txt: impl Into<String>, key: &'static str, act: Act) -> MenuItem {
+    MenuItem { ico, txt: txt.into(), key, act: Some(act), on: false }
+}
+pub fn sep() -> MenuItem {
+    MenuItem { ico: "", txt: String::new(), key: "", act: None, on: false }
+}
+
+pub struct Menu {
+    pub pos: Pos2,
+    pub items: Vec<MenuItem>,
+    pub born: f64,
+    /// Rutas sobre las que actúa.
+    pub on: Vec<String>,
+    pub up: bool,
+}
+
+enum Dialog {
+    Trash(Vec<String>),
+    Settings,
+}
+
+pub enum Ahead {
+    Place(Source, f32),
+    File(String),
+}
+
+pub struct App {
+    pub set: Settings,
+    pub th: Theme,
+    pub lib: Library,
+    loaded: bool,
+    t0: Instant,
+    rx: Receiver<Msg>,
+    tx: Sender<Msg>,
+    cfg: Arc<Mutex<ScanCfg>>,
+    scanner: Scanner,
+    pub thumbs: Thumbs,
+    learned: Vec<Learned>,
+    pub preview: preview::Preview,
+
+    source: Source,
+    query: String,
+    list: Vec<u32>,
+    lay: Layout,
+    lay_key: (u32, u32, u8),
+    lay_ids: Vec<u64>,
+    /// ratón y teclado simulados por el guion de prueba
+    inject: Vec<Event>,
+    inject2: Vec<Event>,
+    ids_ok: bool,
+    asked_close: bool,
+    boot: u8,
+    /// cambios que pueden esperar, y cuánto costó el último repaso de la lista
+    soft_dirty: bool,
+    soft_layout: bool,
+    heavy_at: Instant,
+    heavy_cost: f32,
+    dirty: bool,
+    relayout: bool,
+    cards: Vec<Card>,
+    sects: Vec<Sect>,
+    /// 0 todo, 1 sólo fotos, 2 sólo videos
+    only: u8,
+    lazy: bool,
+    assoc: Option<(usize, usize)>,
+    counts: [usize; 4],
+    drive_counts: HashMap<char, usize>,
+    scroll: f32,
+    target: f32,
+    pub sel: HashSet<u64>,
+    cursor: Option<usize>,
+    anchor: usize,
+    band: Option<Pos2>,
+    hover: Option<(usize, f64)>,
+    history: Vec<(Source, f32)>,
+    /// lo que se deshizo con «atrás», para poder volver con «adelante»
+    pub future: Vec<Ahead>,
+    /// botones laterales del ratón pendientes: (atrás, adelante)
+    side: (bool, bool),
+
+    pub menu: Option<Menu>,
+    dialog: Option<Dialog>,
+    toast: Option<(String, f64, &'static str)>,
+    pub viewer: Option<Viewer>,
+    pub player: Option<mpv::Player>,
+    player_rx: Option<Receiver<Result<mpv::Player, String>>>,
+    pub player_err: Option<String>,
+    get_proc: Option<mpv::GetProc>,
+    exif: Arc<Mutex<Option<(String, Option<probe::Exif>)>>>,
+    exif_for: String,
+    lib_dirty: Option<Instant>,
+    cornered: bool,
+    hwnd: Option<windows::Win32::Foundation::HWND>,
+    /// material pedido a Windows y si no lo admite
+    glass: Option<(u8, bool)>,
+    no_glass: bool,
+    pub max_tex: usize,
+    pub pip: Option<Vec2>,
+    pub scan_secs: f32,
+    pub viewer_name: String,
+    demo: Option<Demo>,
+}
+
+/// Recorrido automático para medir y capturar la interfaz (`LIV_PRUEBA=guion.txt`).
+struct Demo {
+    steps: Vec<(f64, String)>,
+    start: Instant,
+    frames: Vec<f32>,
+    last: Instant,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, t0: Instant, open: Vec<String>) -> App {
+        let ctx = &cc.egui_ctx;
+        theme::install_fonts(ctx);
+        let set = Settings::load();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
+        let roots = std::env::var("LIV_RAICES").map(|s| s.split(';').filter(|x| !x.is_empty()).map(|x| x.replace('/', "\\")).collect()).unwrap_or_default();
+        let cfg = Arc::new(Mutex::new(ScanCfg { roots, hidden: set.hidden.clone(), system: set.system, min_kb: set.min_kb }));
+        let scanner = Scanner::new(tx.clone(), wake.clone());
+        // si se abrió para ver un archivo, la biblioteca espera a que se cierre el visor
+        let lazy = !open.is_empty();
+        if !lazy {
+            // el índice guardado se lee aparte; la ventana ya está en pantalla
+            let (tx, wake) = (tx.clone(), wake.clone());
+            std::thread::spawn(move || {
+                let lib = Library::load(&data_dir().join("indice.bin")).unwrap_or_default();
+                let _ = tx.send(Msg::Library { lib, done: false, secs: -1.0 });
+                wake();
+            });
+        }
+        let demo = std::env::var("LIV_PRUEBA").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| Demo {
+            steps: s
+                .lines()
+                .filter_map(|l| l.trim().split_once(' ').and_then(|(t, c)| Some((t.parse().ok()?, c.to_string()))))
+                .collect(),
+            start: Instant::now(),
+            frames: vec![],
+            last: Instant::now(),
+        });
+        let max_tex = cc.gl.as_ref().map_or(8192, |gl| unsafe {
+            use eframe::glow::HasContext;
+            gl.get_parameter_i32(eframe::glow::MAX_TEXTURE_SIZE) as usize
+        });
+        let mut a = App {
+            th: if set.theme == 1 { Theme::light() } else { Theme::dark() },
+            set,
+            lib: Library::default(),
+            loaded: false,
+            t0,
+            rx,
+            tx,
+            cfg,
+            scanner,
+            thumbs: Thumbs::new(ctx),
+            learned: vec![],
+            preview: preview::Preview::new(ctx),
+            source: Source::All,
+            query: String::new(),
+            list: vec![],
+            lay: Layout::default(),
+            lay_key: (0, 0, 9),
+            lay_ids: vec![],
+            inject: vec![],
+            inject2: vec![],
+            ids_ok: false,
+            asked_close: false,
+            boot: 0,
+            soft_dirty: false,
+            soft_layout: false,
+            heavy_at: Instant::now(),
+            heavy_cost: 0.0,
+            dirty: true,
+            relayout: true,
+            cards: vec![],
+            sects: vec![],
+            only: 0,
+            lazy,
+            assoc: None,
+            counts: [0; 4],
+            drive_counts: HashMap::new(),
+            scroll: 0.0,
+            target: 0.0,
+            sel: HashSet::new(),
+            cursor: None,
+            anchor: 0,
+            band: None,
+            hover: None,
+            history: vec![],
+            future: vec![],
+            side: (false, false),
+            menu: None,
+            dialog: None,
+            toast: None,
+            viewer: None,
+            player: None,
+            player_rx: None,
+            player_err: None,
+            get_proc: cc.get_proc_address.clone(),
+            exif: Default::default(),
+            exif_for: String::new(),
+            lib_dirty: None,
+            cornered: false,
+            hwnd: None,
+            glass: None,
+            no_glass: false,
+            max_tex,
+            pip: None,
+            scan_secs: 0.0,
+            viewer_name: String::new(),
+            demo,
+        };
+        if let Some(first) = open.first() {
+            a.open_files(ctx, first.clone(), open);
+        }
+        a
+    }
+
+    // ------------------------------------------------------------ motor de video
+
+    pub fn ensure_player(&mut self, ctx: &Context) {
+        if self.player.is_some() || self.player_rx.is_some() || self.player_err.is_some() {
+            return;
+        }
+        let Some(gp) = self.get_proc.clone() else {
+            self.player_err = Some("La ventana no tiene contexto OpenGL".into());
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c, hw) = (ctx.clone(), self.set.hwdec);
+        std::thread::spawn(move || {
+            let r = mpv::Player::create(c.clone(), gp, &[("hwdec", if hw { "auto-safe" } else { "no" })]);
+            let _ = tx.send(r);
+            c.request_repaint();
+        });
+        self.player_rx = Some(rx);
+    }
+
+    fn pump_player(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.player_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.player_rx = None;
+                match r {
+                    Ok(p) => {
+                        anota("motor de video listo");
+                        self.player = Some(p);
+                        self.apply_all_video();
+                        if let Some(v) = &mut self.viewer {
+                            v.need_load = true;
+                        }
+                    }
+                    Err(e) => {
+                        anota(&format!("motor de video: {e}"));
+                        self.player_err = Some(e);
+                    }
+                }
+            }
+        }
+        let _ = ctx;
+        if let Some(p) = &mut self.player {
+            p.pump();
+        }
+    }
+
+    // ------------------------------------------------------------ biblioteca
+
+    fn drain(&mut self, ctx: &Context) {
+        if self.lazy && self.viewer.is_none() {
+            self.lazy = false;
+            let (tx, c) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let lib = Library::load(&data_dir().join("indice.bin")).unwrap_or_default();
+                let _ = tx.send(Msg::Library { lib, done: false, secs: -1.0 });
+                c.request_repaint();
+            });
+        }
+        if self.boot > 0 {
+            self.boot -= 1;
+            ctx.request_repaint();
+            if self.boot == 0 {
+                self.scanner.start(self.cfg.lock().unwrap().clone(), &self.lib);
+                let c = ctx.clone();
+                scan::watch(self.cfg.clone(), self.tx.clone(), Arc::new(move || c.request_repaint()));
+                self.ensure_player(ctx);
+                let s = format!("galería a la vista a los {:.0} ms", self.t0.elapsed().as_secs_f64() * 1e3);
+                eprintln!("{s}");
+                anota(&format!("abierta: {s}, {} elementos guardados", self.lib.items.len()));
+            }
+        }
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Library { lib, done, secs } => {
+                    let boot = secs < 0.0;
+                    if boot && !lib.items.is_empty() {
+                        eprintln!("índice: {} elementos a los {:.0} ms", lib.items.len(), self.t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                    let same = done
+                        && lib.items.len() == self.lib.items.len()
+                        && par(lib.items.len(), |r| r.into_iter().all(|i| self.lib.find(&lib.path(i as u32)).map_or(false, |j| self.lib.key(j) == lib.key(i as u32)))).into_iter().all(|x| x);
+                    if !same {
+                        let old = std::mem::replace(&mut self.lib, lib);
+                        std::thread::spawn(move || drop(old));
+                        self.dirty = true;
+                    }
+                    if boot {
+                        self.loaded = true;
+                        self.boot = 3; // primero se pinta la galería; explorar y cargar el motor van después
+                    }
+                    if done {
+                        self.scan_secs = secs;
+                        let s = format!("exploración: {} elementos en {secs:.2} s", self.lib.items.len());
+                        eprintln!("{s}");
+                        anota(&s);
+                        self.touch();
+                    }
+                }
+                Msg::Probed(v) => {
+                    for (h, m) in v {
+                        if let Some(&i) = self.lib.by_path.get(&h) {
+                            let it = &mut self.lib.items[i as usize];
+                            let old = (it.date, it.w, it.h);
+                            m.apply(it);
+                            self.soft_dirty |= it.date != old.0;
+                            self.soft_layout |= (it.w, it.h) != (old.1, old.2);
+                        }
+                    }
+                    self.touch();
+                }
+                Msg::Changed { upserts, removed } => {
+                    for (d, it) in upserts {
+                        self.lib.upsert(&d, it);
+                    }
+                    for p in removed {
+                        self.lib.remove(&p);
+                    }
+                    self.dirty = true;
+                    self.touch();
+                }
+                Msg::Rescan => self.rescan(),
+            }
+        }
+        for (p, w, h, dur) in std::mem::take(&mut self.learned) {
+            if let Some(i) = self.lib.find(&p) {
+                let it = &mut self.lib.items[i as usize];
+                if (it.w, it.h) != (w, h) || (it.dur - dur).abs() > 0.01 {
+                    if it.w as f32 * h as f32 != it.h as f32 * w as f32 {
+                        self.soft_layout = true;
+                    }
+                    (it.w, it.h, it.dur) = (w, h, dur);
+                    self.lib_dirty.get_or_insert(Instant::now());
+                }
+            }
+        }
+        // cambios menores (medidas, fechas EXIF): se aplican sin robarle cuadros al desplazamiento
+        let still = (self.target - self.scroll).abs() < 1.0;
+        let since = self.heavy_at.elapsed().as_secs_f32();
+        if self.soft_dirty && still && since > (self.heavy_cost * 25.0).max(1.5) {
+            self.dirty = true;
+        }
+        if self.soft_layout && since > self.heavy_cost * if still { 6.0 } else { 40.0 } {
+            self.relayout = true;
+        } else if self.soft_layout || self.soft_dirty {
+            ctx.request_repaint_after_secs(0.25);
+        }
+        if still && self.lib_dirty.map_or(false, |t| t.elapsed().as_secs() > 20) {
+            self.save_lib();
+        }
+    }
+
+    fn touch(&mut self) {
+        self.lib_dirty.get_or_insert(Instant::now());
+    }
+
+    fn save_lib(&mut self) {
+        self.lib_dirty = None;
+        let l = Library { items: self.lib.items.clone(), dirs: self.lib.dirs.clone(), ..Default::default() };
+        std::thread::spawn(move || {
+            let _ = l.save(&data_dir().join("indice.bin"));
+        });
+    }
+
+    pub fn rescan(&mut self) {
+        if self.loaded {
+            let mut c = self.cfg.lock().unwrap();
+            (c.hidden, c.system, c.min_kb) = (self.set.hidden.clone(), self.set.system, self.set.min_kb);
+            self.scanner.start(c.clone(), &self.lib);
+        }
+    }
+
+    pub fn is_fav(&self, p: &str) -> bool {
+        self.set.favorites.contains(p)
+    }
+
+    /// Rehace la lista filtrada y ordenada, sin perder el lugar.
+    fn refilter(&mut self) {
+        self.dirty = false;
+        self.soft_dirty = false;
+        self.ids_ok = false;
+        self.relayout = true;
+        let lib = &self.lib;
+        self.counts = [lib.items.len(), 0, 0, self.set.favorites.len()];
+        self.drive_counts.clear();
+        let mut per_dir = vec![(0usize, u32::MAX, i64::MIN); lib.dirs.len()];
+        for (i, it) in lib.items.iter().enumerate() {
+            self.counts[if it.kind == Kind::Photo { 1 } else { 2 }] += 1;
+            let d = &mut per_dir[it.dir as usize];
+            d.0 += 1;
+            if it.date > d.2 {
+                (d.1, d.2) = (i as u32, it.date);
+            }
+        }
+        for (d, c) in lib.dirs.iter().zip(&per_dir) {
+            *self.drive_counts.entry(d.chars().next().unwrap_or('?')).or_default() += c.0;
+        }
+        let toks: Vec<String> = fold(&self.query).split_whitespace().map(String::from).collect();
+        // qué palabras cumple ya cada carpeta: así sólo se miran los nombres cuando hace falta
+        let all = (1u64 << toks.len().min(63)) - 1;
+        let dir_hit: Vec<u64> = if toks.is_empty() {
+            vec![0; lib.dirs.len()]
+        } else {
+            par(lib.dirs.len(), |r| {
+                r.map(|i| {
+                    let s = fold(&lib.dirs[i]);
+                    toks.iter().take(63).enumerate().fold(0u64, |a, (k, t)| a | ((s.contains(t.as_str()) as u64) << k))
+                })
+                .collect::<Vec<_>>()
+            })
+            .concat()
+        };
+        let toks: Vec<(String, Option<i32>, Option<u32>)> = toks
+            .into_iter()
+            .take(63)
+            .map(|t| {
+                let (y, m) = (t.parse().ok().filter(|_| t.len() == 4), MESES.iter().position(|m| *m == t).map(|m| m as u32 + 1));
+                (t, y, m)
+            })
+            .collect();
+        let hit = |dir: u32, name: &str, date: i64| {
+            let h = dir_hit[dir as usize];
+            if h == all {
+                return true;
+            }
+            let s = fold(name);
+            toks.iter().enumerate().all(|(k, (t, y, m))| {
+                h >> k & 1 == 1 || s.contains(t.as_str()) || ((y.is_some() || m.is_some()) && {
+                    let c = civil(date);
+                    *y == Some(c.0 as i32) || *m == Some(c.1 as u32)
+                })
+            })
+        };
+        let recent = scan::tz() + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) - 30 * 86400;
+        let dir_ok: Vec<bool> = match &self.source {
+            Source::Dir(r) => lib.dirs.iter().map(|d| scan::under(d, r)).collect(),
+            Source::Browse(r) if !r.is_empty() => {
+                let r = r.trim_end_matches('\\');
+                lib.dirs.iter().map(|d| if toks.is_empty() { d.trim_end_matches('\\').eq_ignore_ascii_case(r) } else { scan::under(d, r) }).collect()
+            }
+            Source::Browse(_) | Source::Moments | Source::Albums => vec![false; lib.dirs.len()],
+            Source::Smart(k) => par(lib.dirs.len(), |r| r.map(|i| albums::smart_dir(&fold(&lib.dirs[i])) >> k & 1 == 1).collect::<Vec<_>>()).concat(),
+            _ => vec![true; lib.dirs.len()],
+        };
+        let favs: std::collections::HashSet<u32> = if self.source == Source::Favs { self.set.favorites.iter().filter_map(|p| lib.find(p)).collect() } else { Default::default() };
+        let source = &self.source;
+        let month = match *source {
+            Source::Month(y, m) => from_civil(y, m, 1, 0, 0, 0)..if m == 12 { from_civil(y + 1, 1, 1, 0, 0, 0) } else { from_civil(y, m + 1, 1, 0, 0, 0) },
+            _ => 0..0,
+        };
+        let only = self.only;
+        let mut v: Vec<u32> = par(lib.items.len(), |r| r.map(|i| i as u32)
+            .filter(|&i| {
+                let it = &lib.items[i as usize];
+                (match source {
+                    Source::Photos => it.kind == Kind::Photo,
+                    Source::Videos => it.kind == Kind::Video,
+                    Source::Favs => favs.contains(&i),
+                    Source::Recent => it.mtime >= recent,
+                    Source::Month(..) => month.contains(&it.date),
+                    Source::Smart(k) => dir_ok[it.dir as usize] || albums::smart_name(&it.name) >> k & 1 == 1,
+                    _ => dir_ok[it.dir as usize],
+                }) && (only == 0 || (only == 1) == (it.kind == Kind::Photo)) && hit(it.dir, &it.name, it.date)
+            })
+            .collect::<Vec<_>>())
+        .concat();
+        let g = |i: &u32| &lib.items[*i as usize];
+        let ty = |i: &u32| std::cmp::Reverse(g(i).date);
+        match self.set.sort {
+            1 => v.sort_by_cached_key(|i| albums::natural(&g(i).name)),
+            2 => v.sort_by_key(|i| (g(i).size, ty(i))),
+            3 => v.sort_by_key(|i| ((g(i).dur * 100.0) as u64, ty(i))),
+            4 => v.sort_by_key(|i| (g(i).w as u64 * g(i).h as u64, ty(i))),
+            _ => v.sort_by_key(|i| (g(i).date, g(i).dir, *i)),
+        }
+        if self.set.desc {
+            v.reverse();
+        }
+        // agrupar: orden estable, así cada grupo conserva dentro el orden elegido
+        match self.set.group {
+            0 | 1 | 2 if self.set.sort != 0 => {
+                let k = self.set.group;
+                v.sort_by_cached_key(|i| {
+                    let (y, m, d, ..) = civil(g(i).date);
+                    std::cmp::Reverse((y, if k == 2 { 0 } else { m }, if k == 1 { d } else { 0 }))
+                });
+            }
+            3 => v.sort_by_key(|i| g(i).dir),
+            5 => v.sort_by_cached_key(|i| ext_of(&g(i).name).to_ascii_lowercase()),
+            6 => v.sort_by_key(|i| lib.dirs[g(i).dir as usize].bytes().next().map(|b| b.to_ascii_uppercase())),
+            _ => {}
+        }
+        self.list = v;
+        self.build_cards();
+    }
+
+    fn groups(&self) -> Vec<(String, usize, usize)> {
+        let mut by = self.set.group;
+        if by == 0 && !self.query.is_empty() && self.list.len() < 400 {
+            // pocos resultados repartidos en muchos meses: mejor por año que una fila casi vacía por mes
+            let mut ms: Vec<_> = self.list.iter().map(|&i| civil(self.lib.items[i as usize].date)).map(|c| (c.0, c.1)).collect();
+            ms.dedup();
+            if ms.len() > 3 && self.list.len() < ms.len() * 4 {
+                by = 2;
+            }
+        }
+        if by == 4 || self.list.is_empty() {
+            return vec![(String::new(), 0, self.list.len())];
+        }
+        let mut out: Vec<(String, usize, usize)> = vec![];
+        let mut last = (i64::MIN, 0, 0);
+        let mut day = (i64::MIN, u32::MAX);
+        for (n, &i) in self.list.iter().enumerate() {
+            let it = &self.lib.items[i as usize];
+            let dk = (it.date.div_euclid(86400), if by == 3 { it.dir } else { 0 });
+            if dk == day && by < 4 {
+                out.last_mut().unwrap().2 = n + 1;
+                continue;
+            }
+            day = dk;
+            let (y, m, d, ..) = civil(it.date);
+            let k = match by {
+                0 => (y as i64, m, 0),
+                1 => (y as i64, m, d),
+                2 => (y as i64, 0, 0),
+                5 => (ext_of(&it.name).bytes().fold(7, |h, b| h * 131 + b.to_ascii_lowercase() as i64), 0, 0),
+                6 => (self.lib.dirs[it.dir as usize].bytes().next().map_or(0, |b| b.to_ascii_uppercase()) as i64, 0, 0),
+                _ => (it.dir as i64, 0, 0),
+            };
+            if k != last {
+                last = k;
+                let l = match by {
+                    0 => format!("{} {y}", cap(MESES[m as usize - 1])),
+                    1 => cap(fecha_larga(it.date).rsplit_once(',').unwrap().0),
+                    2 => y.to_string(),
+                    5 => match ext_of(&it.name) {
+                        "" => "Sin extensión".into(),
+                        e if e.len() > 8 => "Sin extensión".into(),
+                        e => e.to_uppercase(),
+                    },
+                    6 => format!("Disco {}:", self.lib.dirs[it.dir as usize].chars().next().unwrap_or('?').to_ascii_uppercase()),
+                    _ => {
+                        let d = &self.lib.dirs[it.dir as usize];
+                        format!("{}  ·  {}", albums::dir_name(d), split_path(d.trim_end_matches('\\')).0)
+                    }
+                };
+                out.push((l, n, n));
+            }
+            out.last_mut().unwrap().2 = n + 1;
+        }
+        out
+    }
+
+    fn do_layout(&mut self, w: f32) {
+        let key = (w as u32, (self.set.tile * 10.0) as u32, self.set.layout);
+        if !self.relayout && key == self.lay_key {
+            return;
+        }
+        // ancla: el primer elemento a la vista se queda donde estaba
+        let anchor = (self.scroll > 4.0)
+            .then(|| self.lay.visible(self.scroll, self.scroll + 400.0).next())
+            .flatten()
+            .and_then(|i| Some((i, self.lay.tiles[i].top() - self.scroll, self.lay_ids.get(i).copied()?)));
+        self.relayout = false;
+        self.soft_layout = false;
+        let t0 = Instant::now();
+        self.lay_key = key;
+        let mode = [Mode::Justified, Mode::Columns, Mode::Grid][self.set.layout.min(2) as usize];
+        let top = self.place_cards(w);
+        let its = &self.lib.items;
+        let g = self.groups();
+        self.lay = Layout::build(
+            &g,
+            |n| {
+                let it = &its[self.list[n] as usize];
+                if it.w > 0 { it.w as f32 / it.h.max(1) as f32 } else if it.kind == Kind::Video { 16.0 / 9.0 } else { 4.0 / 3.0 }
+            },
+            mode,
+            w,
+            self.set.tile,
+            top,
+        );
+        if !self.ids_ok {
+            let (lib, list) = (&self.lib, &self.list);
+            self.lay_ids = par(list.len(), |r| r.map(|k| path_hash(lib.dir(list[k]), &lib.items[list[k] as usize].name)).collect::<Vec<_>>()).concat();
+            self.ids_ok = true;
+        }
+        if let Some((i, off, id)) = anchor {
+            let at = if self.lay_ids.get(i) == Some(&id) { Some(i) } else { self.lay_ids.iter().position(|x| *x == id) };
+            if let Some(i) = at {
+                let d = self.target - self.scroll;
+                self.scroll = self.lay.tiles[i].top() - off;
+                self.target = self.scroll + d;
+            }
+        }
+        self.heavy_at = Instant::now();
+        self.heavy_cost = t0.elapsed().as_secs_f32();
+    }
+
+    fn go(&mut self, s: Source) {
+        if s != self.source {
+            self.future.clear();
+            self.history.push((std::mem::replace(&mut self.source, s), self.target));
+            self.reset_view();
+        }
+    }
+    /// Un paso atrás: cierra lo que esté encima (menú, ventana, visor) o vuelve al sitio anterior.
+    fn back(&mut self, ctx: &Context) {
+        if self.menu.take().is_some() || self.dialog.take().is_some() {
+        } else if self.viewer.as_ref().map_or(false, |v| v.closing.is_none()) {
+            let mut v = self.viewer.take().unwrap();
+            if let Some(e) = &mut v.edit {
+                e.quit();
+                self.viewer = Some(v);
+                ctx.request_repaint();
+                return;
+            }
+            self.close_viewer(ctx, &mut v, ctx.input(|i| i.time));
+            self.viewer = Some(v);
+        } else if let Some((s, at)) = self.history.pop() {
+            self.future.push(Ahead::Place(std::mem::replace(&mut self.source, s), self.target));
+            self.reset_view();
+            (self.scroll, self.target) = (at, at); // vuelve justo donde estaba
+        }
+        ctx.request_repaint();
+    }
+    fn forward(&mut self, ctx: &Context) {
+        if self.menu.is_some() || self.dialog.is_some() || self.viewer.as_ref().map_or(false, |v| v.closing.is_none()) {
+            return;
+        }
+        match self.future.pop() {
+            Some(Ahead::Place(s, at)) => {
+                self.history.push((std::mem::replace(&mut self.source, s), self.target));
+                self.reset_view();
+                (self.scroll, self.target) = (at, at);
+            }
+            Some(Ahead::File(p)) => {
+                let i = self.lib.find(&p).and_then(|i| self.list.iter().position(|x| *x == i));
+                let rest = std::mem::take(&mut self.future);
+                match i {
+                    Some(i) => self.open_at(ctx, i, None),
+                    None if Path::new(&p).is_file() => self.open_files(ctx, p.clone(), vec![p]),
+                    None => {}
+                }
+                self.future = rest;
+            }
+            None => {}
+        }
+        ctx.request_repaint();
+    }
+    fn reset_view(&mut self) {
+        self.scroll = 0.0;
+        self.target = 0.0;
+        self.sel.clear();
+        self.cursor = None;
+        self.dirty = true;
+    }
+
+    /// Un archivo recién escrito por la propia app: entra en la galería sin esperar al vigilante.
+    pub fn file_saved(&mut self, path: &str) {
+        let (dir, name) = split_path(path);
+        if let (Ok(m), Some(k)) = (std::fs::metadata(path), kind_of(path)) {
+            let mut it = crate::scan::make_item(name, k, &m);
+            crate::probe::probe(Path::new(path), name).apply(&mut it);
+            self.lib.upsert(dir, it);
+            self.dirty = true;
+            self.touch();
+        }
+    }
+    pub fn toast(&mut self, ctx: &Context, s: impl Into<String>, ico: &'static str) {
+        self.toast = Some((s.into(), ctx.input(|i| i.time), ico));
+        ctx.request_repaint();
+    }
+
+    // ------------------------------------------------------------ acciones
+
+    fn selected(&self) -> Vec<String> {
+        self.list.iter().zip(&self.lay_ids).filter(|(_, h)| self.sel.contains(h)).map(|(&i, _)| self.lib.path(i)).collect()
+    }
+
+    pub fn act(&mut self, ctx: &Context, a: Act, on: Vec<String>) {
+        let n = on.len();
+        let files = if n == 1 { "Archivo".to_string() } else { format!("{n} archivos") };
+        match a {
+            Act::Open => {
+                if let Some(i) = on.first().and_then(|p| self.lib.find(p)).and_then(|i| self.list.iter().position(|x| *x == i)) {
+                    self.open_at(ctx, i, None);
+                }
+            }
+            Act::Edit => {
+                if self.viewer.is_none() {
+                    match on.first().and_then(|p| self.lib.find(p)).and_then(|i| self.list.iter().position(|x| *x == i)) {
+                        Some(i) => self.open_at(ctx, i, None),
+                        None => return,
+                    }
+                }
+                if let Some(mut v) = self.viewer.take() {
+                    self.start_edit(ctx, &mut v);
+                    self.viewer = Some(v);
+                }
+            }
+            Act::Fav => {
+                let all = on.iter().all(|p| self.is_fav(p));
+                for p in on {
+                    if all {
+                        self.set.favorites.remove(&p);
+                    } else {
+                        self.set.favorites.insert(p);
+                    }
+                }
+                self.counts[3] = self.set.favorites.len();
+                self.dirty |= self.source == Source::Favs;
+                self.set.save();
+                self.toast(ctx, if all { "Quitado de favoritos" } else { "Añadido a favoritos" }, if all { ic::HEART } else { ic::HEART_FILL });
+            }
+            Act::Copy => {
+                if winutil::copy_files(&on) {
+                    self.toast(ctx, format!("{files} en el portapapeles"), ic::COPY);
+                }
+            }
+            Act::CopyPath => {
+                ctx.copy_text(on.join("\r\n"));
+                self.toast(ctx, "Ruta copiada", ic::LINK);
+            }
+            Act::Reveal => on.first().map(|p| winutil::reveal(p)).unwrap_or(()),
+            Act::OpenWith => on.first().map(|p| winutil::open_with(p)).unwrap_or(()),
+            Act::Wallpaper => {
+                let ok = on.first().map_or(false, |p| winutil::wallpaper(p));
+                self.toast(ctx, if ok { "Fondo de pantalla cambiado" } else { "Windows no aceptó esa imagen como fondo" }, ic::WALL);
+            }
+            Act::Trash => {
+                if !on.is_empty() {
+                    self.dialog = Some(Dialog::Trash(on));
+                }
+            }
+            Act::HideFolder => {
+                if let Some(p) = on.first() {
+                    let d = if Path::new(p).is_dir() { p.clone() } else { split_path(p).0.to_string() };
+                    self.toast(ctx, format!("Carpeta oculta: {d}. Se recupera en Ajustes"), ic::HIDE);
+                    self.set.hidden.push(d);
+                    self.set.save();
+                    self.rescan();
+                }
+            }
+            Act::GoFolder => {
+                if let Some(p) = on.first() {
+                    let d = split_path(p).0.to_string();
+                    self.viewer = None;
+                    self.go(Source::Browse(d));
+                }
+            }
+            Act::Flat => {
+                if let Some(d) = on.into_iter().next() {
+                    self.go(Source::Dir(d));
+                }
+            }
+            Act::SelectAll => self.sel = self.lay_ids.iter().copied().collect(),
+            Act::Rescan => self.rescan(),
+            Act::Sort(s) => {
+                self.set.sort = s;
+                self.set.desc = s != 1;
+                self.dirty = true;
+            }
+            Act::Order(d) => {
+                self.set.desc = d;
+                self.dirty = true;
+            }
+            Act::Group(g) => {
+                self.set.group = g;
+                self.dirty = true;
+            }
+            Act::Speed(s) => {
+                if let Some(p) = &self.player {
+                    p.mpv.set("speed", &s.to_string());
+                }
+            }
+            Act::Slide(s) => self.set.slide_secs = s,
+            Act::CopyFrame => {
+                if let Some(v) = &mut self.viewer {
+                    v.copy_image = true;
+                }
+            }
+        }
+    }
+
+    pub fn open_at(&mut self, ctx: &Context, i: usize, from: Option<Rect>) {
+        let paths = self.list.iter().map(|&x| self.lib.path(x)).collect();
+        self.ensure_player(ctx);
+        self.menu = None;
+        self.future.clear();
+        self.viewer = Some(Viewer::new(paths, i, from, ctx.input(|i| i.time)));
+    }
+
+    /// Abre archivos sueltos (doble clic en Windows, arrastrar y soltar). Con uno solo navega por su carpeta.
+    pub fn open_files(&mut self, ctx: &Context, first: String, all: Vec<String>) {
+        let first = std::fs::canonicalize(&first).ok().and_then(|p| p.to_str().map(|s| s.trim_start_matches(r"\\?\").to_string())).unwrap_or(first);
+        if Path::new(&first).is_dir() {
+            self.go(Source::Browse(first.trim_end_matches('\\').into()));
+            return;
+        }
+        let mut v: Vec<String> = if all.len() > 1 {
+            all
+        } else {
+            let (d, _) = split_path(&first);
+            let mut v: Vec<String> = std::fs::read_dir(format!("{d}\\"))
+                .map(|r| r.flatten().filter_map(|e| e.file_name().to_str().map(String::from)).filter(|n| kind_of(n).is_some()).map(|n| join(d, &n)).collect())
+                .unwrap_or_default();
+            v.sort_by_cached_key(|p| fold(p));
+            v
+        };
+        let i = v.iter().position(|p| p.eq_ignore_ascii_case(&first)).unwrap_or_else(|| {
+            v.insert(0, first);
+            0
+        });
+        self.ensure_player(ctx);
+        self.viewer = Some(Viewer::new(v, i, None, ctx.input(|i| i.time)));
+    }
+
+    // ------------------------------------------------------------ ventana
+
+    fn frame_edges(&self, ui: &mut Ui, r: Rect) {
+        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false));
+        if max {
+            return;
+        }
+        use ResizeDirection::*;
+        let b = 5.0;
+        let Some(p) = ui.input(|i| i.pointer.hover_pos()) else { return };
+        let (l, rr, t, bo) = (p.x < r.left() + b, p.x > r.right() - b, p.y < r.top() + b, p.y > r.bottom() - b);
+        let (d, c) = match (l, rr, t, bo) {
+            (true, _, true, _) => (NorthWest, CursorIcon::ResizeNwSe),
+            (_, true, _, true) => (SouthEast, CursorIcon::ResizeNwSe),
+            (_, true, true, _) => (NorthEast, CursorIcon::ResizeNeSw),
+            (true, _, _, true) => (SouthWest, CursorIcon::ResizeNeSw),
+            (true, ..) => (West, CursorIcon::ResizeHorizontal),
+            (_, true, ..) => (East, CursorIcon::ResizeHorizontal),
+            (_, _, true, _) => (North, CursorIcon::ResizeVertical),
+            (_, _, _, true) => (South, CursorIcon::ResizeVertical),
+            _ => return,
+        };
+        ui.ctx().set_cursor_icon(c);
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(d));
+        }
+    }
+
+    /// Botones de ventana; devuelve el borde izquierdo que ocupan.
+    pub fn window_buttons(&mut self, ui: &mut Ui, th: &Theme, r: Rect) -> f32 {
+        let w = 44.0;
+        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let at = |k: f32| Rect::from_min_size(pos2(r.right() - w * k, r.top()), vec2(w, 48.0));
+        let o = Btn { size: 10.0, ..Default::default() };
+        if ibtn(ui, th, at(1.0), "wc", ic::CLOSE, "", Btn { danger: true, ..o }).clicked() {
+            self.asked_close = true;
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        if ibtn(ui, th, at(2.0), "wx", if max { ic::RESTORE } else { ic::MAX }, "", o).clicked() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!max));
+        }
+        if ibtn(ui, th, at(3.0), "wm", ic::MIN, "", o).clicked() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        r.right() - w * 3.0
+    }
+
+    pub fn drag_area(&self, ui: &mut Ui, r: Rect, id: &str) {
+        let d = ui.interact(r, ui.scope_id().with(id), Sense::click_and_drag());
+        if d.drag_started_by(PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if d.double_clicked() {
+            let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!max));
+        }
+    }
+
+    fn titlebar(&mut self, ui: &mut Ui, r: Rect) {
+        let th = self.th;
+        self.drag_area(ui, r, "drag");
+        let left = self.window_buttons(ui, &th, r);
+        let y = r.center().y;
+        let l = Rect::from_center_size(pos2(r.left() + 25.0, y), vec2(24.0, 24.0));
+        theme::logo(ui.painter(), l, &th);
+        label(ui.painter(), pos2(l.right() + 10.0, y), "Liv", semi(14.5), th.text, 90.0);
+        let b = |x: f32| Rect::from_center_size(pos2(x, y), vec2(34.0, 32.0));
+        let x0 = r.left() + 134.0;
+        if ibtn(ui, &th, b(x0), "side", ic::SIDEBAR, "Barra lateral (Ctrl+B)", Btn::default()).clicked() {
+            self.set.sidebar = !self.set.sidebar;
+        }
+        let off = self.history.is_empty();
+        if ibtn(ui, &th, b(x0 + 36.0), "back", ic::BACK, "Atrás (botón lateral del ratón, Alt+←)", Btn { off, ..Default::default() }).clicked() {
+            self.back(&ui.ctx().clone());
+        }
+        let off = self.future.is_empty();
+        if r.width() > 760.0 && ibtn(ui, &th, b(x0 + 72.0), "fwd", ic::FWD, "Adelante (botón lateral del ratón, Alt+→)", Btn { off, ..Default::default() }).clicked() {
+            self.forward(&ui.ctx().clone());
+        }
+        // buscador
+        let w = (r.width() * 0.36).clamp(180.0, 460.0);
+        let s = Rect::from_center_size(pos2(r.center().x.max(x0 + if r.width() > 760.0 { 102.0 } else { 66.0 } + w / 2.0), y), vec2(w, 33.0));
+        let id = Id::unique("buscar");
+        let foc = ui.memory(|m| m.has_focus(id));
+        let t = ui.ctx().animate_bool_with_time(id.with("f"), foc, 0.15);
+        let base = if th.dark > 0.5 { Color32::from_white_alpha(14) } else { Color32::from_white_alpha(150) };
+        ui.painter().rect_filled(s, 10.0, base);
+        ui.painter().rect_stroke(s, 10.0, Stroke::new(1.0 + t * 0.6, th.line.lerp_to_gamma(th.accent, t)), StrokeKind::Inside);
+        ui.painter().text(pos2(s.left() + 18.0, y), Align2::CENTER_CENTER, ic::SEARCH, icon(13.0), th.sub);
+        let te = TextEdit::singleline(&mut self.query)
+            .id(id)
+            .frame(Frame::NONE)
+            .font(reg(13.5))
+            .text_color(th.text)
+            .align(Align2::LEFT_CENTER)
+            .hint_text(RichText::new("Buscar por nombre, carpeta, mes o año").color(th.sub).font(reg(13.0)));
+        let tr = Rect::from_min_max(pos2(s.left() + 34.0, s.top() + 1.0), pos2(s.right() - 32.0, s.bottom() - 1.0));
+        if ui.put(tr, te).changed() {
+            self.reset_view();
+        }
+        if !self.query.is_empty() {
+            let c = Rect::from_center_size(pos2(s.right() - 18.0, y), vec2(24.0, 24.0));
+            if ibtn(ui, &th, c, "qx", ic::CLOSE, "", Btn { size: 9.0, ..Default::default() }).clicked() {
+                self.query.clear();
+                self.reset_view();
+            }
+        }
+        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let dark = th.dark > 0.5;
+        if ibtn(ui, &th, b(left - 60.0), "tema", if dark { ic::SUN } else { ic::MOON }, if dark { "Tema claro" } else { "Tema oscuro" }, Btn::default()).clicked() {
+            self.set.theme = if dark { 1 } else { 2 };
+            self.set.save();
+        }
+        if ibtn(ui, &th, b(left - 24.0), "cfg", ic::GEAR, "Ajustes", Btn::default()).clicked() {
+            self.dialog = Some(Dialog::Settings);
+        }
+    }
+
+    fn side_item(&mut self, ui: &mut Ui, r: Rect, ico: &str, txt: &str, count: Option<usize>, s: Source) -> Response {
+        let th = self.th;
+        let on = self.source == s;
+        let resp = ui.interact(r, Id::unique(("lado", txt, format!("{s:?}"))), Sense::click());
+        let t = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+        let a = ui.ctx().animate_bool_with_time(resp.id.with("a"), on, 0.18);
+        let p = ui.painter();
+        let sel = if th.dark > 0.5 { th.soft } else { Color32::from_white_alpha(215) };
+        p.rect_filled(r, 9.0, th.hover.gamma_multiply(t * (1.0 - a)));
+        p.rect_filled(r, 9.0, sel.gamma_multiply(a));
+        if a > 0.0 {
+            let h = 16.0 * a;
+            p.rect_filled(Rect::from_center_size(pos2(r.left() + 3.5, r.center().y), vec2(3.0, h)), 1.5, th.accent);
+        }
+        p.text(pos2(r.left() + 23.0, r.center().y), Align2::CENTER_CENTER, ico, icon(15.0), th.sub.lerp_to_gamma(th.accent, a.max(t * 0.6)));
+        let cw = if let Some(c) = count {
+            p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, miles(c), reg(11.5), th.sub).width() + 14.0
+        } else {
+            0.0
+        };
+        label(p, pos2(r.left() + 42.0, r.center().y), txt, if on { semi(13.5) } else { reg(13.5) }, th.text, r.width() - 52.0 - cw);
+        if resp.clicked() {
+            self.go(s);
+        }
+        resp
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, r: Rect) {
+        let th = self.th;
+        let mut y = r.top() + 6.0;
+        let mut row = |h: f32| {
+            let q = Rect::from_min_size(pos2(r.left() + 10.0, y), vec2(r.width() - 18.0, h));
+            y += h + 2.0;
+            q
+        };
+        let sec = |ui: &mut Ui, q: Rect, s: &str| {
+            ui.painter().hline(q.x_range().shrink(8.0), q.top() + 5.0, Stroke::new(1.0, th.line));
+            label(ui.painter(), pos2(q.left() + 12.0, q.bottom() - 10.0), s, semi(11.5), th.sub, 200.0);
+        };
+        let c = self.counts;
+        self.side_item(ui, row(34.0), ic::ALL, "Todo", Some(c[0]), Source::All);
+        self.side_item(ui, row(34.0), ic::PHOTOS, "Fotos", Some(c[1]), Source::Photos);
+        self.side_item(ui, row(34.0), ic::VIDEO, "Videos", Some(c[2]), Source::Videos);
+        self.side_item(ui, row(34.0), ic::HEART, "Favoritos", Some(c[3]), Source::Favs);
+        self.side_item(ui, row(34.0), ic::CLOCK, "Últimos 30 días", None, Source::Recent);
+        let q = row(36.0);
+        sec(ui, q, "Explorar");
+        self.side_item(ui, row(34.0), ic::CALENDAR, "Momentos", None, Source::Moments);
+        self.side_item(ui, row(34.0), ic::ALBUM, "Álbumes", None, Source::Albums);
+        self.side_item(ui, row(34.0), ic::FOLDER, "Carpetas", None, Source::Browse(String::new()));
+        let q = row(36.0);
+        sec(ui, q, "Accesos");
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        for (ico, n, d) in [(ic::DESKTOP, "Escritorio", "Desktop"), (ic::DOWNLOAD, "Descargas", "Downloads"), (ic::PHOTOS, "Imágenes", "Pictures"), (ic::VIDEO, "Mis videos", "Videos")] {
+            let q = row(32.0);
+            self.side_item(ui, q, ico, n, None, Source::Browse(format!("{home}\\{d}")));
+        }
+        let q = row(36.0);
+        sec(ui, q, "Discos");
+        let mut ds: Vec<_> = self.drive_counts.iter().map(|(a, b)| (*a, *b)).collect();
+        ds.sort_unstable();
+        for (d, n) in ds {
+            let q = row(32.0);
+            if q.bottom() < r.bottom() - 40.0 {
+                self.side_item(ui, q, ic::DISK, &format!("Disco {d}:"), Some(n), Source::Browse(format!("{d}:")));
+            }
+        }
+        // estado
+        let run = self.scanner.running.load(std::sync::atomic::Ordering::Relaxed);
+        let pend = self.thumbs.pending();
+        if run || pend > 0 {
+            let s = if run { format!("Explorando… {}", miles(self.scanner.found.load(std::sync::atomic::Ordering::Relaxed))) } else { format!("Miniaturas: {pend}") };
+            let p = ui.painter();
+            let c = pos2(r.left() + 26.0, r.bottom() - 20.0);
+            spinner(p, c, 6.0, th.accent, ui.input(|i| i.time));
+            label(p, pos2(c.x + 16.0, c.y), &s, reg(12.0), th.sub, r.width() - 60.0);
+            ui.ctx().request_repaint_after_secs(0.033);
+        }
+    }
+
+    // ------------------------------------------------------------ contenido
+
+    fn title(&self) -> String {
+        match &self.source {
+            Source::All => "Todo".into(),
+            Source::Photos => "Fotos".into(),
+            Source::Videos => "Videos".into(),
+            Source::Favs => "Favoritos".into(),
+            Source::Recent => "Últimos 30 días".into(),
+            Source::Moments => "Momentos".into(),
+            Source::Browse(d) if d.is_empty() => "Carpetas".into(),
+            Source::Month(y, m) => format!("{} {y}", cap(MESES[*m as usize - 1])),
+            Source::Albums => "Álbumes".into(),
+            Source::Smart(k) => SMART[*k as usize].0.into(),
+            Source::Dir(d) | Source::Browse(d) => {
+                let n = split_path(d.trim_end_matches('\\')).1;
+                if n.is_empty() || n.ends_with(':') { format!("Disco {}", d.trim_end_matches('\\')) } else { n.into() }
+            }
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui, r: Rect) {
+        let th = self.th;
+        let y = r.center().y;
+        if !self.sel.is_empty() {
+            let on = self.selected();
+            let bytes: u64 = on.iter().filter_map(|p| self.lib.find(p)).map(|i| self.lib.items[i as usize].size).sum();
+            let x = Rect::from_center_size(pos2(r.left() + 14.0, y), vec2(30.0, 30.0));
+            if ibtn(ui, &th, x, "selx", ic::CLOSE, "Quitar selección (Esc)", Btn { size: 11.0, ..Default::default() }).clicked() {
+                self.sel.clear();
+                return;
+            }
+            let s = format!("{} {} · {}", miles(on.len()), if on.len() == 1 { "seleccionado" } else { "seleccionados" }, tamano(bytes));
+            label(ui.painter(), pos2(r.left() + 40.0, y), &s, semi(15.0), th.text, 260.0);
+            let mut x = r.right();
+            for (id, ico, tip, act) in [
+                ("sd", ic::TRASH, "Enviar a la papelera (Supr)", Act::Trash),
+                ("sr", ic::FOLDER_OPEN, "Mostrar en el Explorador", Act::Reveal),
+                ("sp", ic::LINK, "Copiar ruta", Act::CopyPath),
+                ("sc", ic::COPY, "Copiar (Ctrl+C)", Act::Copy),
+                ("sf", ic::HEART, "Favorito", Act::Fav),
+            ] {
+                x -= 36.0;
+                if ibtn(ui, &th, Rect::from_min_size(pos2(x, y - 16.0), vec2(34.0, 32.0)), id, ico, tip, Btn::default()).clicked() {
+                    self.act(ui.ctx(), act, on.clone());
+                }
+            }
+            return;
+        }
+        let only_cards = self.only_cards();
+        // controles de la derecha, según el espacio
+        let mut x = r.right();
+        let mut put = |w: f32| {
+            x -= w;
+            let q = Rect::from_min_size(pos2(x, y - 16.0), vec2(w, 32.0));
+            x -= 6.0;
+            q
+        };
+        if !only_cards {
+            let q = put(34.0);
+            if ibtn(ui, &th, q, "inf", ic::INFO, "Detalles (I)", Btn { active: self.set.info, ..Default::default() }).clicked() {
+                self.set.info = !self.set.info;
+            }
+        }
+        // ordenar y agrupar dicen siempre lo que está puesto
+        const SORTS: [&str; 5] = ["Fecha", "Nombre", "Tamaño", "Duración", "Resolución"];
+        const GROUPS: [&str; 7] = ["Mes", "Día", "Año", "Carpeta", "Sin grupos", "Formato", "Disco"];
+        let wide = r.width() > 820.0;
+        let width = |ui: &Ui, s: &str| ui.painter().layout_no_wrap(s.into(), semi(12.5), th.text).size().x + 46.0;
+        if !only_cards {
+            let txt = GROUPS[self.set.group.min(6) as usize];
+            let q = put(if wide { width(ui, txt) } else { 34.0 });
+            let hit = if wide { tbtn(ui, &th, q.min, 32.0, "agr", ic::GROUP, txt, Btn::default()).0 } else { ibtn(ui, &th, q, "agr", ic::GROUP, "Agrupar", Btn::default()) };
+            if hit.on_hover_text("Agrupar por…").clicked() {
+                let v = [0usize, 1, 2, 3, 6, 5, 4].iter().map(|&i| MenuItem { on: self.set.group == i as u8, ..mi([ic::CALENDAR, ic::CALENDAR, ic::CALENDAR, ic::FOLDER, ic::ALL, ic::PHOTOS, ic::DISK][i], if i == 4 { "Sin grupos".to_string() } else { format!("Agrupar por {}", GROUPS[i].to_lowercase()) }, "", Act::Group(i as u8)) }).collect();
+                self.open_menu(ui.ctx(), pos2(q.right() - 200.0, q.bottom() + 6.0), v, vec![]);
+            }
+        }
+        {
+            let s = self.set.sort.min(4) as usize;
+            let txt = if only_cards && s > 2 { "Cantidad" } else { SORTS[s] };
+            let ico = if self.set.desc { ic::DOWN } else { ic::UP };
+            let q = put(if wide { width(ui, txt) } else { 34.0 });
+            let hit = if wide { tbtn(ui, &th, q.min, 32.0, "ord", ico, txt, Btn::default()).0 } else { ibtn(ui, &th, q, "ord", ic::SORT, "Ordenar", Btn::default()) };
+            if hit.on_hover_text("Ordenar por…").clicked() {
+                let names: &[&str] = if matches!(self.source, Source::Moments) { &SORTS[..1] } else if only_cards { &["Fecha", "Nombre", "Tamaño", "Cantidad"] } else { &SORTS };
+                let mut v: Vec<MenuItem> = names.iter().enumerate().map(|(i, n)| MenuItem { on: s == i || (only_cards && s > 2 && i == 3), ..mi(ic::SORT, format!("Ordenar por {}", n.to_lowercase()), "", Act::Sort(i as u8)) }).collect();
+                v.push(sep());
+                let (a, b) = match s {
+                    0 => ("Más reciente primero", "Más antiguo primero"),
+                    1 => ("De la Z a la A", "De la A a la Z"),
+                    _ => ("Mayor primero", "Menor primero"),
+                };
+                v.push(MenuItem { on: self.set.desc, ..mi(ic::DOWN, a, "", Act::Order(true)) });
+                v.push(MenuItem { on: !self.set.desc, ..mi(ic::UP, b, "", Act::Order(false)) });
+                self.open_menu(ui.ctx(), pos2(q.right() - 210.0, q.bottom() + 6.0), v, vec![]);
+            }
+        }
+        // todo junto o por subcarpetas
+        let flat = match &self.source {
+            Source::Browse(d) if !d.is_empty() => Some((false, d.clone())),
+            Source::Dir(d) => Some((true, d.clone())),
+            _ => None,
+        };
+        if let Some((on, d)) = flat {
+            let q = put(34.0);
+            if ibtn(ui, &th, q, "junto", ic::FLAT, if on { "Volver a ver por carpetas" } else { "Ver todo junto, incluidas las subcarpetas" }, Btn { active: on, ..Default::default() }).clicked() {
+                self.source = if on { Source::Browse(d) } else { Source::Dir(d) };
+                self.reset_view();
+            }
+        }
+        // qué se muestra
+        if r.width() > 640.0 && !matches!(self.source, Source::Photos | Source::Videos) {
+            let q = put(108.0);
+            if let Some(i) = segments(ui, &th, q, Id::unique("que"), &[ic::ALL, ic::PHOTOS, ic::VIDEO], self.only as usize, icon(14.0), &["Fotos y videos", "Sólo fotos", "Sólo videos"]) {
+                self.only = i as u8;
+                self.reset_view();
+            }
+        }
+        if !only_cards {
+            let q = put(108.0);
+            let tips = ["Mosaico: fotos completas en filas", "Columnas: fotos completas en columnas", "Cuadrícula: recortadas en cuadrado"];
+            if let Some(i) = segments(ui, &th, q, Id::unique("modo"), &["", "", ""], self.set.layout as usize, icon(14.0), &tips) {
+                self.set.layout = i as u8;
+            }
+            // dibujitos de cada acomodo
+            for (i, cells) in [
+                &[(0.0, 0.0, 9.0, 6.0), (10.5, 0.0, 4.5, 6.0), (0.0, 7.5, 4.5, 6.0), (6.0, 7.5, 9.0, 6.0)][..],
+                &[(0.0, 0.0, 6.7, 8.0), (0.0, 9.5, 6.7, 4.0), (8.2, 0.0, 6.7, 4.0), (8.2, 5.5, 6.7, 8.0)][..],
+                &[(0.6, 0.0, 6.0, 6.0), (8.2, 0.0, 6.0, 6.0), (0.6, 7.6, 6.0, 6.0), (8.2, 7.6, 6.0, 6.0)][..],
+            ]
+            .iter()
+            .enumerate()
+            {
+                let o = pos2(q.left() + 36.0 * i as f32 + 10.5, q.center().y - 6.8);
+                let c = if i == self.set.layout as usize { th.accent } else { th.sub };
+                for (x, y, w, h) in cells.iter() {
+                    ui.painter().rect_stroke(Rect::from_min_size(o + vec2(*x, *y), vec2(*w, *h)), 1.5, Stroke::new(1.2, c), StrokeKind::Inside);
+                }
+            }
+        }
+        {
+            if r.width() > 760.0 {
+                let q = put(118.0);
+                ui.painter().text(pos2(q.left() + 6.0, y), Align2::CENTER_CENTER, ic::PHOTOS, icon(10.0), th.sub);
+                ui.painter().text(pos2(q.right() - 8.0, y), Align2::CENTER_CENTER, ic::PHOTOS, icon(15.0), th.sub);
+                let s = Rect::from_min_max(pos2(q.left() + 20.0, q.top()), pos2(q.right() - 26.0, q.bottom()));
+                slider(ui, &th, s, Id::unique("tam"), &mut self.set.tile, 90.0, 420.0, 210.0).on_hover_text("Tamaño (Ctrl + rueda)");
+            }
+        }
+        let w = x - r.left();
+        let s = {
+            let (n, k) = (self.list.len(), self.cards.len());
+            let one = |n: usize, a: &str, b: &str| format!("{} {}", miles(n), if n == 1 { a } else { b });
+            match &self.source {
+                Source::Moments => one(k, "mes", "meses"),
+                Source::Albums => one(k, "álbum", "álbumes"),
+                Source::Browse(d) if d.is_empty() => String::new(),
+                Source::Browse(_) if k > 0 && n > 0 => format!("{} · {}", one(k, "carpeta", "carpetas"), one(n, "archivo", "archivos")),
+                Source::Browse(_) if k > 0 => one(k, "carpeta", "carpetas"),
+                _ => one(n, "elemento", "elementos"),
+            }
+        };
+        let sw = ui.painter().layout_no_wrap(s.clone(), reg(12.5), th.sub).size().x;
+        let at = pos2(r.left() + 4.0, y);
+        let t = match &self.source {
+            Source::Browse(d) | Source::Dir(d) if !d.is_empty() => self.crumbs(ui, at, (w - sw - 30.0).max(120.0)),
+            _ => label(ui.painter(), at, &self.title(), semi(21.0), th.text, w * 0.7),
+        };
+        label(ui.painter(), pos2(r.left() + t + 16.0, y + 3.0), &s, reg(12.5), th.sub, (w - t - 20.0).max(4.0));
+    }
+
+    pub fn open_menu(&mut self, ctx: &Context, pos: Pos2, items: Vec<MenuItem>, on: Vec<String>) {
+        self.menu = Some(Menu { pos, items, born: ctx.input(|i| i.time), on, up: false });
+    }
+
+    fn wheel(ui: &Ui) -> (f32, bool) {
+        ui.input(|i| {
+            let mut d = 0.0;
+            for e in &i.events {
+                if let Event::MouseWheel { unit, delta, .. } = e {
+                    d += delta.y * if *unit == MouseWheelUnit::Point { 1.0 / 50.0 } else if *unit == MouseWheelUnit::Page { 6.0 } else { 1.0 };
+                }
+            }
+            (d, i.modifiers.command)
+        })
+    }
+
+    fn grid(&mut self, ui: &mut Ui, r: Rect, live: bool) {
+        let th = self.th;
+        let ctx = ui.ctx().clone();
+        let bar = 58.0;
+        let area = Rect::from_min_max(r.min, pos2(r.right() - bar, r.bottom()));
+        self.do_layout(area.width());
+        let max = (self.lay.height - r.height() + 24.0).max(0.0);
+        let resp = ui.interact(area, Id::unique("rejilla"), Sense::click_and_drag());
+        let ptr = ui.input(|i| i.pointer.hover_pos()).filter(|p| live && r.contains(*p) && ctx.layer_id_at(*p).map_or(true, |l| l == ui.layer_id()));
+        let blocked = self.menu.is_some() || self.dialog.is_some();
+        if ptr.is_some() && !blocked {
+            let (d, ctrl) = Self::wheel(ui);
+            if d != 0.0 && ctrl {
+                self.set.tile = (self.set.tile * 1.12f32.powf(d)).clamp(90.0, 420.0);
+            } else if d != 0.0 {
+                self.target -= d * 130.0;
+            }
+        }
+        if live && !blocked {
+            self.grid_keys(ui, r);
+        }
+        self.target = self.target.clamp(0.0, max);
+        let dt = ui.input(|i| i.stable_dt).min(0.05);
+        let diff = self.target - self.scroll;
+        if diff.abs() > 0.4 {
+            let old = self.scroll;
+            self.scroll += diff * (1.0 - (-dt * 15.0).exp());
+            if self.scroll == old {
+                self.scroll = self.target; // ya no hay precisión para acercarse más
+            }
+            ctx.request_repaint();
+        } else {
+            self.scroll = self.target;
+        }
+        self.scroll = self.scroll.clamp(0.0, max);
+
+        let clip = ui.painter().with_clip_rect(r);
+        let org = area.min.to_vec2() - vec2(0.0, self.scroll);
+        let at = |t: Rect| t.translate(org);
+        let hovered = ptr
+            .filter(|p| area.contains(*p) && self.band.is_none() && !blocked)
+            .and_then(|p| self.lay.visible(self.scroll, self.scroll + r.height()).find(|&i| at(self.lay.tiles[i]).contains(p)));
+        let now = ui.input(|i| i.time);
+        match (hovered, self.hover) {
+            (Some(h), Some((o, _))) if h == o => {}
+            (Some(h), _) => self.hover = Some((h, now)),
+            (None, _) => self.hover = None,
+        }
+
+        // peticiones: lo visible primero, luego lo que viene
+        let (h, s) = (r.height(), self.scroll);
+        let mut order: Vec<usize> = self.lay.visible(s, s + h).collect();
+        if (self.target - s).abs() < h * 3.0 {
+            order.extend(self.lay.visible(s + h, s + h * 2.2).filter(|i| self.lay.tiles[*i].top() > s + h));
+            order.extend(self.lay.visible(s - h * 0.8, s).filter(|i| self.lay.tiles[*i].bottom() < s));
+        }
+        if self.viewer.is_none() {
+            let lib = &self.lib;
+            let reqs: Vec<(u64, Box<dyn FnOnce() -> (String, bool)>)> = self
+                .card_covers(s - 80.0, s + h * 1.6)
+                .into_iter()
+                .chain(order.iter().map(|&n| self.list[n]))
+                .filter(|&i| !lib.items[i as usize].cloud)
+                .map(|i| {
+                    let (p, v) = (lib.path(i), lib.items[i as usize].kind == Kind::Video);
+                    (lib.key(i), Box::new(move || (p, v)) as Box<dyn FnOnce() -> (String, bool)>)
+                })
+                .collect();
+            self.thumbs.want(reqs.into_iter());
+        }
+
+        // cabeceras
+        for hd in &self.lay.heads {
+            let y = area.top() + hd.y - self.scroll;
+            if y > r.bottom() {
+                break;
+            }
+            if y + layout::HEAD_H > r.top() {
+                let w = label(&clip, pos2(area.left() + 4.0, y + 26.0), &hd.label, semi(15.5), th.text, area.width() - 120.0);
+                label(&clip, pos2(area.left() + w + 16.0, y + 27.5), &miles(hd.end - hd.start), reg(12.0), th.sub, 90.0);
+            }
+        }
+
+        // miniaturas
+        let vis: Vec<usize> = self.lay.visible(self.scroll, self.scroll + r.height()).collect();
+        let skip = self.viewer.as_ref().and_then(|v| v.flying());
+        let mut busy = false;
+        for n in vis {
+            let i = self.list[n];
+            let q = at(self.lay.tiles[n]);
+            let id = self.lay_ids[n];
+            let it = &self.lib.items[i as usize];
+            let sel = self.sel.contains(&id);
+            let hot = hovered == Some(n);
+            let st = ctx.animate_bool_with_time(Id::unique(("s", id)), sel, 0.12);
+            let ht = ctx.animate_bool_with_time(Id::unique(("h", id)), hot, 0.14);
+            let q2 = q.shrink(st * (q.width() * 0.05).min(9.0));
+            let rad = CornerRadius::same(8);
+            let slot = self.thumbs.get(self.lib.key(i));
+            if skip.is_some() && skip == Some(id) {
+                clip.rect_filled(q2, rad, th.card);
+                continue;
+            }
+            let fade = slot.map_or(0.0, |s| ((now - s.born) / 0.18).clamp(0.0, 1.0) as f32);
+            if fade < 1.0 {
+                busy |= slot.is_some();
+                clip.rect_filled(q2, rad, th.card);
+            }
+            match slot.and_then(|s| s.tex.as_ref()) {
+                Some(t) => {
+                    let [tw, tht] = t.resolution();
+                    let uv = cover(tw as f32 / tht as f32, q2.width() / q2.height(), 1.0 + ht * 0.045);
+                    clip.add(RectShape::filled(q2, rad, Color32::WHITE.gamma_multiply(fade)).with_texture(t.id(), uv));
+                }
+                None if slot.is_some() || it.cloud => {
+                    let e = if it.cloud { "Sólo en la nube".to_string() } else { ext_of(&it.name).to_uppercase() };
+                    clip.text(q2.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, if it.kind == Kind::Video { ic::VIDEO } else { ic::PHOTOS }, icon(20.0), th.sub);
+                    clip.text(q2.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, e, semi(11.0), th.sub);
+                }
+                None => {}
+            }
+            // vista previa animada del video bajo el puntero
+            if hot && it.kind == Kind::Video && !it.cloud {
+                let t = self.hover.map_or(0.0, |h| now - h.1);
+                if t > 0.35 {
+                    let step = ((t - 0.35) / 0.55) as usize;
+                    let k = 0.05 + 0.9 * (step % 14) as f64 / 14.0;
+                    let path = self.lib.path(i);
+                    if let Some(tex) = self.preview.frame(&ctx, &path, k, true) {
+                        let [a, b] = tex.resolution();
+                        clip.add(RectShape::filled(q2, rad, Color32::WHITE).with_texture(tex.id(), cover(a as f32 / b as f32, q2.width() / q2.height(), 1.0)));
+                    }
+                    let pr = Rect::from_min_size(pos2(q2.left() + 8.0, q2.bottom() - 7.0), vec2((q2.width() - 16.0) * k as f32, 3.0));
+                    clip.rect_filled(pr, 1.5, Color32::WHITE);
+                }
+                ctx.request_repaint_after_secs(0.05);
+            }
+            if ht > 0.0 && q2.height() > 70.0 && q2.width() > 70.0 {
+                let g = Rect::from_min_max(pos2(q2.left(), q2.bottom() - 54.0), q2.max);
+                let mut m = Mesh::default();
+                let (c0, c1) = (Color32::TRANSPARENT, Color32::from_black_alpha((170.0 * ht) as u8));
+                let k = 8.0;
+                for (p, c) in [(g.left_top(), c0), (g.right_top(), c0), (pos2(g.right(), g.bottom() - k), c1), (pos2(g.right() - k * 0.3, g.bottom() - k * 0.3), c1), (pos2(g.right() - k, g.bottom()), c1), (pos2(g.left() + k, g.bottom()), c1), (pos2(g.left() + k * 0.3, g.bottom() - k * 0.3), c1), (pos2(g.left(), g.bottom() - k), c1)] {
+                    m.colored_vertex(p, c);
+                }
+                (1..7).for_each(|j| m.add_triangle(0, j, j + 1));
+                clip.add(Shape::mesh(m));
+                label(&clip, pos2(q2.left() + 10.0, q2.bottom() - 17.0), &it.name, semi(12.0), Color32::WHITE.gamma_multiply(ht), q2.width() - if it.dur > 0.0 { 74.0 } else { 20.0 });
+            }
+            if it.kind == Kind::Video && q2.width() > 60.0 {
+                let s = if it.dur > 0.0 { duracion(it.dur as f64) } else { String::new() };
+                let g = clip.layout_no_wrap(s, semi(11.0), Color32::WHITE);
+                let w = g.size().x + if it.dur > 0.0 { 27.0 } else { 22.0 };
+                let b = Rect::from_min_size(pos2(q2.right() - w - 7.0, q2.bottom() - 27.0), vec2(w, 20.0));
+                clip.rect_filled(b, 10.0, Color32::from_black_alpha(150));
+                clip.text(pos2(b.left() + 11.5, b.center().y), Align2::CENTER_CENTER, ic::PLAY_FILL, icon(8.5), Color32::WHITE);
+                clip.galley(pos2(b.left() + 20.0, b.center().y - g.size().y / 2.0), g, Color32::WHITE);
+            }
+            if self.set.favorites.len() > 0 && self.set.favorites.contains(&self.lib.path(i)) {
+                let c = pos2(q2.right() - 17.0, q2.top() + 17.0);
+                clip.circle_filled(c, 11.0, Color32::from_black_alpha(110));
+                clip.text(c, Align2::CENTER_CENTER, ic::HEART_FILL, icon(11.0), rgbc(0xf0a6ff));
+            }
+            let chk = ht.max(st).max(if self.sel.is_empty() { 0.0 } else { 0.75 });
+            if chk > 0.0 {
+                let c = pos2(q2.left() + 18.0, q2.top() + 18.0);
+                clip.circle_filled(c, 10.0, Color32::from_black_alpha((90.0 * chk) as u8).lerp_to_gamma(th.accent, st));
+                clip.circle_stroke(c, 10.0, Stroke::new(1.6, Color32::WHITE.gamma_multiply(chk)));
+                if st > 0.0 {
+                    clip.text(c, Align2::CENTER_CENTER, ic::CHECK, icon(10.5 * st), th.on_accent);
+                }
+            }
+            if st > 0.0 {
+                clip.rect_stroke(q2, rad, Stroke::new(3.0 * st, th.accent), StrokeKind::Outside);
+            } else if self.cursor == Some(n) {
+                clip.rect_stroke(q2, rad, Stroke::new(2.0, th.accent), StrokeKind::Outside);
+            }
+        }
+        if busy {
+            ctx.request_repaint();
+        }
+
+        if self.list.is_empty() && self.cards.is_empty() {
+            self.empty(ui, r);
+        }
+        if !self.cards.is_empty() {
+            self.draw_cards(ui, &clip, r, org, live && !blocked);
+        }
+
+        // ratón
+        let mods = ui.input(|i| i.modifiers);
+        if resp.clicked() && !blocked {
+            ui.memory_mut(|m| m.stop_text_input());
+            if let (Some(n), Some(p)) = (hovered, resp.interact_pointer_pos()) {
+                let id = self.lay_ids[n];
+                let q = at(self.lay.tiles[n]);
+                let box_hit = p.x < q.left() + 34.0 && p.y < q.top() + 34.0;
+                if mods.shift {
+                    let (a, b) = (self.anchor.min(n), self.anchor.max(n));
+                    self.sel.extend(self.lay_ids[a..=b.min(self.lay_ids.len() - 1)].iter());
+                } else if mods.command || box_hit || !self.sel.is_empty() {
+                    if !self.sel.remove(&id) {
+                        self.sel.insert(id);
+                    }
+                    self.anchor = n;
+                } else {
+                    self.cursor = Some(n);
+                    self.open_at(&ctx, n, Some(q));
+                }
+            } else {
+                self.sel.clear();
+                self.cursor = None;
+            }
+        }
+        if resp.secondary_clicked() {
+            if let Some(n) = hovered {
+                let id = self.lay_ids[n];
+                if !self.sel.contains(&id) {
+                    self.sel.clear();
+                }
+                let on = if self.sel.is_empty() { vec![self.lib.path(self.list[n])] } else { self.selected() };
+                self.cursor = Some(n);
+                let pos = resp.interact_pointer_pos().unwrap_or_default();
+                self.media_menu(&ctx, pos, on, true);
+            }
+        }
+        // selección por recuadro
+        if resp.drag_started_by(PointerButton::Primary) {
+            self.band = ui.input(|i| i.pointer.press_origin()).map(|p| p - org);
+        }
+        if let (Some(a), Some(p)) = (self.band, ui.input(|i| i.pointer.latest_pos())) {
+            let b = p - org;
+            let q = Rect::from_two_pos(a, b);
+            if !mods.command {
+                self.sel.clear();
+            }
+            for n in self.lay.visible(q.top(), q.bottom()) {
+                if self.lay.tiles[n].intersects(q) {
+                    self.sel.insert(self.lay_ids[n]);
+                }
+            }
+            clip.rect(at(q), 4.0, th.accent.gamma_multiply(0.18), Stroke::new(1.2, th.accent), StrokeKind::Inside);
+            let edge = if p.y < r.top() + 30.0 { p.y - r.top() - 30.0 } else if p.y > r.bottom() - 30.0 { p.y - r.bottom() + 30.0 } else { 0.0 };
+            if edge != 0.0 {
+                self.target += edge.clamp(-60.0, 60.0) * dt * 22.0;
+                ctx.request_repaint();
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.band = None;
+            }
+        }
+        self.timeline(ui, Rect::from_min_max(pos2(area.right(), r.top()), r.max), max, r.height());
+    }
+
+    fn timeline(&mut self, ui: &mut Ui, r: Rect, max: f32, page: f32) {
+        if max < 1.0 {
+            return;
+        }
+        let th = self.th;
+        let resp = ui.interact(r, Id::unique("linea"), Sense::click_and_drag());
+        let track = r.shrink2(vec2(0.0, 12.0));
+        let k = (self.scroll / max).clamp(0.0, 1.0);
+        if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on()) {
+            self.target = ((p.y - track.top()) / track.height()).clamp(0.0, 1.0) * max;
+            self.scroll = self.target;
+            ui.ctx().request_repaint();
+        }
+        let act = resp.hovered() || resp.dragged() || (self.target - self.scroll).abs() > 60.0;
+        let t = ui.ctx().animate_bool_with_time(resp.id.with("a"), act, 0.2);
+        let p = ui.painter().with_clip_rect(r.expand2(vec2(120.0, 0.0)));
+        let dates = (self.set.group < 3 || self.source == Source::Moments) && !matches!(self.source, Source::Albums | Source::Browse(_));
+        let marks: Vec<(f32, String)> = if self.list.is_empty() { self.sects.iter().map(|s| (s.y, s.title.clone())).collect() } else { self.lay.heads.iter().map(|h| (h.y, h.label.clone())).collect() };
+        let mut years = vec![];
+        if dates {
+            let mut last = String::new();
+            let mut ly = f32::MIN;
+            for (hy, hl) in &marks {
+                let y = track.top() + (hy / max).min(1.0) * track.height();
+                let yr = hl.rsplit(' ').next().unwrap_or("").to_string();
+                if yr != last {
+                    if y - ly > 20.0 {
+                        years.push((y, yr.clone()));
+                        ly = y;
+                    }
+                    last = yr;
+                } else if y - ly > 9.0 && t > 0.0 {
+                    p.circle_filled(pos2(r.right() - 11.0, y), 1.5, th.sub.gamma_multiply(t * 0.7));
+                    ly = ly.max(y - 9.0);
+                }
+            }
+        }
+        let y = track.top() + k * track.height();
+        for (yy, s) in years {
+            if (yy - y).abs() > 20.0 || t < 0.1 {
+                p.text(pos2(r.right() - 8.0, yy), Align2::RIGHT_CENTER, s, reg(11.0), th.sub.gamma_multiply(0.55 + 0.45 * t));
+            }
+        }
+        let h = (page / (max + page) * track.height()).clamp(26.0, 90.0);
+        let b = Rect::from_center_size(pos2(r.right() - 3.0, y.clamp(track.top() + h / 2.0 - 10.0, track.bottom() - h / 2.0 + 10.0)), vec2(3.0 + t * 2.0, h));
+        p.rect_filled(b, 2.5, th.accent.gamma_multiply(0.55 + 0.45 * t));
+        if t > 0.02 {
+            let k = marks.partition_point(|m| m.0 <= self.scroll + 11.0);
+            if let Some((_, l)) = marks.get(k.saturating_sub(1)).filter(|m| !m.1.is_empty()) {
+                let g = elide(&p, l, semi(12.5), th.text, 240.0);
+                let w = g.size().x + 24.0;
+                let q = Rect::from_min_size(pos2(r.right() - 14.0 - w, y - 14.0), vec2(w, 28.0));
+                shadow(&p, q, 14, 14, th.shadow.gamma_multiply(t));
+                p.rect_filled(q, 14.0, th.pop.gamma_multiply(t));
+                p.galley_with_override_text_color(pos2(q.left() + 12.0, q.center().y - g.size().y / 2.0), g, th.text.gamma_multiply(t));
+            }
+        }
+    }
+
+    fn empty(&self, ui: &Ui, r: Rect) {
+        let th = self.th;
+        let p = ui.painter();
+        let c = r.center() - vec2(0.0, 20.0);
+        let run = !self.loaded || self.scanner.running.load(std::sync::atomic::Ordering::Relaxed);
+        if run && self.query.is_empty() {
+            spinner(p, c - vec2(0.0, 30.0), 16.0, th.accent, ui.input(|i| i.time));
+            p.text(c + vec2(0.0, 14.0), Align2::CENTER_CENTER, "Buscando tus fotos y videos…", semi(16.0), th.text);
+            ui.ctx().request_repaint_after_secs(0.016);
+            return;
+        }
+        let (ico, a, b) = if !self.query.is_empty() {
+            (ic::SEARCH, "Nada coincide con esa búsqueda", "Prueba con otra palabra, un mes o un año")
+        } else if self.source == Source::Favs {
+            (ic::HEART, "Aún no hay favoritos", "Marca una foto o un video con la tecla L")
+        } else {
+            (ic::PHOTOS, "No hay fotos ni videos aquí", "Arrastra archivos a la ventana para abrirlos")
+        };
+        p.circle_filled(c - vec2(0.0, 38.0), 38.0, th.soft);
+        p.text(c - vec2(0.0, 38.0), Align2::CENTER_CENTER, ico, icon(30.0), th.accent);
+        p.text(c + vec2(0.0, 24.0), Align2::CENTER_CENTER, a, semi(16.0), th.text);
+        p.text(c + vec2(0.0, 48.0), Align2::CENTER_CENTER, b, reg(13.0), th.sub);
+    }
+
+    pub fn media_menu(&mut self, ctx: &Context, pos: Pos2, on: Vec<String>, gallery: bool) {
+        let one = on.len() == 1;
+        let video = one && kind_of(&on[0]) == Some(Kind::Video);
+        let fav = on.iter().all(|p| self.is_fav(p));
+        let mut v = vec![];
+        if gallery && one {
+            v.push(mi(if video { ic::PLAY } else { ic::PHOTOS }, if video { "Reproducir" } else { "Abrir" }, "Intro", Act::Open));
+        }
+        if one && crate::viewer::editable(&on[0]) {
+            v.push(mi(ic::EDIT, "Editar", "E", Act::Edit));
+        }
+        v.push(mi(if fav { ic::HEART_FILL } else { ic::HEART }, if fav { "Quitar de favoritos" } else { "Añadir a favoritos" }, "L", Act::Fav));
+        v.push(sep());
+        v.push(mi(ic::COPY, if one { "Copiar archivo" } else { "Copiar archivos" }, "Ctrl+C", Act::Copy));
+        if !gallery && !video {
+            v.push(mi(ic::PHOTOS, "Copiar imagen", "", Act::CopyFrame));
+        }
+        v.push(mi(ic::LINK, "Copiar ruta", "Ctrl+Mayús+C", Act::CopyPath));
+        if one {
+            v.push(sep());
+            v.push(mi(ic::FOLDER, "Ver su carpeta", "", Act::GoFolder));
+            v.push(mi(ic::FOLDER_OPEN, "Mostrar en el Explorador", "", Act::Reveal));
+            v.push(mi(ic::OPEN_WITH, "Abrir con…", "", Act::OpenWith));
+            if !video {
+                v.push(mi(ic::WALL, "Usar como fondo de pantalla", "", Act::Wallpaper));
+            }
+        }
+        if gallery {
+            v.push(sep());
+            v.push(mi(ic::CHECK, "Seleccionar todo", "Ctrl+A", Act::SelectAll));
+            if one {
+                v.push(mi(ic::HIDE, "Ocultar esta carpeta", "", Act::HideFolder));
+            }
+        }
+        v.push(sep());
+        v.push(mi(ic::TRASH, "Enviar a la papelera", "Supr", Act::Trash));
+        self.open_menu(ctx, pos, v, on);
+    }
+
+    fn grid_keys(&mut self, ui: &Ui, r: Rect) {
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let k = |k: Key| ui.input(|i| i.key_pressed(k));
+        let ctrl = ui.input(|i| i.modifiers.command);
+        let shift = ui.input(|i| i.modifiers.shift);
+        if k(Key::PageDown) {
+            self.target += r.height() * 0.9;
+        }
+        if k(Key::PageUp) {
+            self.target -= r.height() * 0.9;
+        }
+        if k(Key::Home) {
+            self.target = 0.0;
+        }
+        if k(Key::End) {
+            self.target = f32::MAX;
+        }
+        if k(Key::Escape) {
+            self.sel.clear();
+            self.cursor = None;
+        }
+        if k(Key::F5) {
+            self.rescan();
+        }
+        if ctrl && k(Key::B) {
+            self.set.sidebar = !self.set.sidebar;
+        }
+        if ctrl && k(Key::A) {
+            self.act(&ctx, Act::SelectAll, vec![]);
+        }
+        if !ctrl && k(Key::I) {
+            self.set.info = !self.set.info;
+        }
+        let n = self.list.len();
+        if n == 0 {
+            return;
+        }
+        let c = self.cursor.unwrap_or(usize::MAX);
+        let mut to = None;
+        if k(Key::ArrowRight) {
+            to = Some(if c == usize::MAX { 0 } else { (c + 1).min(n - 1) });
+        }
+        if k(Key::ArrowLeft) {
+            to = Some(if c == usize::MAX { 0 } else { c.saturating_sub(1) });
+        }
+        if k(Key::ArrowDown) || k(Key::ArrowUp) {
+            let down = k(Key::ArrowDown);
+            to = Some(if c >= n {
+                self.lay.visible(self.scroll, self.scroll + r.height()).next().unwrap_or(0)
+            } else {
+                // el vecino más cercano en la fila de abajo o arriba
+                let t = self.lay.tiles[c];
+                let y = if down { t.bottom() + 1.0 } else { t.top() - 1.0 };
+                self.lay
+                    .visible(y - 700.0, y + 700.0)
+                    .filter(|&i| if down { self.lay.tiles[i].top() > t.center().y + 1.0 } else { self.lay.tiles[i].bottom() < t.center().y - 1.0 })
+                    .min_by(|&a, &b| {
+                        let d = |i: usize| {
+                            let q = self.lay.tiles[i];
+                            (q.center().y - t.center().y).abs() * 3.0 + (q.center().x - t.center().x).abs()
+                        };
+                        d(a).total_cmp(&d(b))
+                    })
+                    .unwrap_or(c)
+            });
+        }
+        if let Some(i) = to {
+            self.cursor = Some(i);
+            if shift {
+                self.sel.insert(self.lay_ids[i]);
+            }
+            let t = self.lay.tiles[i];
+            self.target = self.target.min(t.top() - 50.0).max(t.bottom() + 20.0 - r.height());
+        }
+        let on = if self.sel.is_empty() { self.cursor.filter(|c| *c < n).map(|c| vec![self.lib.path(self.list[c])]).unwrap_or_default() } else { self.selected() };
+        if on.is_empty() {
+            return;
+        }
+        if k(Key::Enter) || k(Key::Space) {
+            let i = self.lib.find(&on[0]).and_then(|i| self.list.iter().position(|x| *x == i));
+            if let Some(i) = i {
+                let q = self.lay.tiles[i].translate(r.min.to_vec2() - vec2(0.0, self.scroll));
+                self.open_at(&ctx, i, Some(q));
+            }
+        }
+        if k(Key::Delete) {
+            self.act(&ctx, Act::Trash, on.clone());
+        }
+        if !ctrl && k(Key::L) {
+            self.act(&ctx, Act::Fav, on.clone());
+        }
+        // Ctrl+C llega como evento de copia, no como tecla
+        if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) {
+            self.act(&ctx, if shift { Act::CopyPath } else { Act::Copy }, on);
+        }
+    }
+
+
+    /// Filas (etiqueta, valor) con los datos de un archivo.
+    pub fn details(&mut self, ctx: &Context, path: &str) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = vec![];
+        let mut add = |a: &str, b: String| {
+            if !b.is_empty() {
+                v.push((a.into(), b));
+            }
+        };
+        let (dir, name) = split_path(path);
+        add("Nombre", name.into());
+        if let Some(i) = self.lib.find(path) {
+            let it = &self.lib.items[i as usize];
+            add("Fecha", cap(&fecha_larga(it.date)));
+            add("Tamaño", tamano(it.size));
+            if it.w > 0 {
+                let mp = it.w as f64 * it.h as f64 / 1e6;
+                add("Dimensiones", format!("{} × {}{}", it.w, it.h, if it.kind == Kind::Photo { format!("  ({mp:.1} MP)").replace('.', ",") } else { String::new() }));
+            }
+            if it.dur > 0.0 {
+                add("Duración", duracion(it.dur as f64));
+            }
+        } else if let Ok(m) = std::fs::metadata(path) {
+            add("Tamaño", tamano(m.len()));
+        }
+        if self.exif_for != path {
+            self.exif_for = path.into();
+            let (e, p, c) = (self.exif.clone(), path.to_string(), ctx.clone());
+            std::thread::spawn(move || {
+                let x = if kind_of(&p) == Some(Kind::Photo) { probe::read_exif(Path::new(&p)) } else { None };
+                *e.lock().unwrap() = Some((p, x));
+                c.request_repaint();
+            });
+        }
+        if let Some((p, Some(e))) = &*self.exif.lock().unwrap() {
+            if p == path {
+                let cam = if e.model.starts_with(&e.make) { e.model.clone() } else { format!("{} {}", e.make, e.model).trim().to_string() };
+                add("Cámara", cam);
+                add("Objetivo", e.lens.clone());
+                let mut s = vec![];
+                if let Some(f) = e.fnum {
+                    s.push(format!("f/{f:.1}"));
+                }
+                if let Some((a, b)) = e.exposure {
+                    s.push(if a >= b { format!("{:.1} s", a as f32 / b as f32) } else { format!("1/{:.0} s", b as f32 / a as f32) });
+                }
+                if let Some(i) = e.iso {
+                    s.push(format!("ISO {i}"));
+                }
+                if let Some(f) = e.focal {
+                    s.push(format!("{f:.0} mm"));
+                }
+                add("Toma", s.join("  ·  "));
+                if let Some((a, o)) = e.gps {
+                    add("Ubicación", format!("{a:.5}, {o:.5}"));
+                }
+            }
+        }
+        add("Carpeta", dir.into());
+        v
+    }
+
+    pub fn detail_rows(ui: &mut Ui, th: &Theme, rows: &[(String, String)]) {
+        for (a, b) in rows {
+            ui.label(RichText::new(a).font(semi(11.5)).color(th.sub));
+            ui.add_space(-4.0);
+            ui.add(Label::new(RichText::new(b).font(reg(13.0)).color(th.text)).wrap().selectable(true));
+            ui.add_space(5.0);
+        }
+    }
+
+    fn info_panel(&mut self, ui: &mut Ui, r: Rect) {
+        let th = self.th;
+        let pick = self.cursor.filter(|c| *c < self.list.len()).or(self.hover.map(|h| h.0).filter(|c| *c < self.list.len()));
+        let pick = if self.sel.len() == 1 { self.lay_ids.iter().position(|h| self.sel.contains(h)) } else { pick };
+        ui.painter().vline(r.left(), r.y_range().shrink(10.0), Stroke::new(1.0, th.line));
+        let q = r.shrink2(vec2(16.0, 10.0));
+        let Some(n) = pick else {
+            ui.painter().text(q.center(), Align2::CENTER_CENTER, "Pasa el puntero por una foto\no selecciónala con las flechas", reg(12.5), th.sub);
+            return;
+        };
+        let i = self.list[n];
+        let im = Rect::from_min_size(q.min, vec2(q.width(), q.width() * 0.68));
+        if let Some(t) = self.thumbs.get(self.lib.key(i)).and_then(|s| s.tex.as_ref()) {
+            let [a, b] = t.resolution();
+            ui.painter().add(RectShape::filled(im, 12.0, Color32::WHITE).with_texture(t.id(), cover(a as f32 / b as f32, im.width() / im.height(), 1.0)));
+        } else {
+            ui.painter().rect_filled(im, 12.0, th.card);
+        }
+        let p = self.lib.path(i);
+        let rows = self.details(ui.ctx(), &p);
+        let body = Rect::from_min_max(pos2(q.left(), im.bottom() + 14.0), q.max);
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            ui.set_clip_rect(body.expand(2.0));
+            ScrollArea::vertical().id_salt("info").auto_shrink(false).show(ui, |ui| Self::detail_rows(ui, &th, &rows));
+        });
+    }
+
+    // ------------------------------------------------------------ capas superiores
+
+    fn menu_ui(&mut self, ui: &mut Ui, full: Rect) {
+        let Some(m) = &self.menu else { return };
+        let th = self.th;
+        let ctx = ui.ctx().clone();
+        let now = ui.input(|i| i.time);
+        let t = ease_out(((now - m.born) / 0.16) as f32);
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        let back = ui.interact(full, Id::unique("menu-fondo"), Sense::click_and_drag());
+        let ih = |i: &MenuItem| if i.act.is_some() { 31.0 } else { 9.0 };
+        let mut w: f32 = 200.0;
+        for i in &m.items {
+            let a = ui.painter().layout_no_wrap(i.txt.clone(), reg(13.0), th.text).size().x;
+            let b = ui.painter().layout_no_wrap(i.key.into(), reg(11.5), th.text).size().x;
+            w = w.max(a + b + 72.0);
+        }
+        let h: f32 = m.items.iter().map(ih).sum::<f32>() + 12.0;
+        let mut pos = m.pos;
+        if m.up {
+            pos.y -= h;
+        }
+        pos.x = pos.x.min(full.right() - w - 8.0).max(full.left() + 8.0);
+        pos.y = pos.y.min(full.bottom() - h - 8.0).max(full.top() + 8.0);
+        let r = Rect::from_min_size(pos + vec2(0.0, (1.0 - t) * if m.up { 8.0 } else { -8.0 }), vec2(w, h));
+        let mut p = ui.painter().clone();
+        p.set_opacity(t);
+        shadow(&p, r, 12, 28, th.shadow);
+        p.rect(r, 12.0, th.pop, Stroke::new(1.0, th.line), StrokeKind::Outside);
+        let mut y = r.top() + 6.0;
+        let mut hit = None;
+        for (k, i) in m.items.iter().enumerate() {
+            let q = Rect::from_min_size(pos2(r.left() + 6.0, y), vec2(w - 12.0, ih(i)));
+            y += ih(i);
+            let Some(act) = &i.act else {
+                p.hline(q.x_range().shrink(6.0), q.center().y, Stroke::new(1.0, th.line));
+                continue;
+            };
+            let resp = ui.interact(q, Id::unique(("menu", k)), Sense::click());
+            let del = matches!(act, Act::Trash);
+            if resp.hovered() {
+                p.rect_filled(q, 7.0, if del { rgbc(0xe5484d).gamma_multiply(0.16) } else { th.hover });
+            }
+            let col = if del { rgbc(0xe5595e) } else if i.on { th.accent } else { th.text };
+            p.text(pos2(q.left() + 17.0, q.center().y), Align2::CENTER_CENTER, if i.on { ic::CHECK } else { i.ico }, icon(14.0), if del || i.on { col } else { th.sub });
+            p.text(pos2(q.left() + 36.0, q.center().y), Align2::LEFT_CENTER, &i.txt, if i.on { semi(13.0) } else { reg(13.0) }, col);
+            p.text(pos2(q.right() - 10.0, q.center().y), Align2::RIGHT_CENTER, i.key, reg(11.5), th.sub);
+            if resp.clicked() {
+                hit = Some(act.clone());
+            }
+        }
+        let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if let Some(a) = hit {
+            let m = self.menu.take().unwrap();
+            self.act(&ctx, a, m.on);
+        } else if esc || (now - m.born > 0.05 && back.contains_pointer() && ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().map_or(false, |p| !r.contains(p)))) {
+            self.menu = None;
+        }
+    }
+
+    fn dialog_ui(&mut self, ui: &mut Ui, full: Rect) {
+        let Some(d) = self.dialog.take() else { return };
+        let th = self.th;
+        let ctx = ui.ctx().clone();
+        let back = ui.interact(full, Id::unique("dlg-fondo"), Sense::click_and_drag());
+        ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(if th.dark > 0.5 { 130 } else { 80 }));
+        let size = match &d {
+            Dialog::Trash(_) => vec2(420.0, 186.0),
+            Dialog::Settings => vec2(620.0, (full.height() - 60.0).min(640.0)),
+        };
+        let r = Rect::from_center_size(full.center(), size.min(full.size() - vec2(20.0, 20.0)));
+        ui.interact(r, Id::unique("dlg"), Sense::click_and_drag());
+        shadow(ui.painter(), r, 16, 40, th.shadow);
+        ui.painter().rect(r, 16.0, th.pop, Stroke::new(1.0, th.line), StrokeKind::Outside);
+        let mut keep = !(back.clicked() || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)));
+        match &d {
+            Dialog::Trash(v) => {
+                let p = ui.painter();
+                p.circle_filled(pos2(r.left() + 44.0, r.top() + 46.0), 20.0, rgbc(0xe5484d).gamma_multiply(0.18));
+                p.text(pos2(r.left() + 44.0, r.top() + 46.0), Align2::CENTER_CENTER, ic::TRASH, icon(17.0), rgbc(0xe5595e));
+                let s = if v.len() == 1 { "¿Enviar a la papelera?".into() } else { format!("¿Enviar {} archivos a la papelera?", miles(v.len())) };
+                label(p, pos2(r.left() + 78.0, r.top() + 36.0), &s, semi(16.0), th.text, r.width() - 100.0);
+                let n = if v.len() == 1 { split_path(&v[0]).1.to_string() } else { v.iter().take(3).map(|p| split_path(p).1).collect::<Vec<_>>().join(", ") + "…" };
+                label(p, pos2(r.left() + 78.0, r.top() + 62.0), &n, reg(13.0), th.sub, r.width() - 100.0);
+                label(p, pos2(r.left() + 78.0, r.top() + 84.0), "Podrás restaurarlo desde la papelera de Windows.", reg(12.5), th.sub, r.width() - 100.0);
+                let y = r.bottom() - 54.0;
+                let (a, w) = tbtn(ui, &th, pos2(r.right() - 178.0, y), 36.0, "tr-si", ic::TRASH, "Enviar a la papelera", Btn { fill: true, danger: true, ..Default::default() });
+                let _ = w;
+                let (b, _) = tbtn(ui, &th, pos2(r.right() - 270.0, y), 36.0, "tr-no", "", "Cancelar", Btn::default());
+                if b.clicked() {
+                    keep = false;
+                }
+                if a.clicked() || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                    keep = false;
+                    if self.viewer.as_ref().map_or(false, |x| v.iter().any(|p| x.path() == p)) {
+                        if let Some(p) = &mut self.player {
+                            // mpv mantiene el archivo abierto: hay que soltarlo primero
+                            let _ = p.mpv.cmd(&["stop"]);
+                        }
+                    }
+                    self.preview.release();
+                    if winutil::trash(v) {
+                        for p in v {
+                            self.lib.remove(p);
+                            self.set.favorites.remove(p);
+                        }
+                        self.sel.clear();
+                        self.cursor = None;
+                        self.dirty = true;
+                        self.touch();
+                        if let Some(x) = &mut self.viewer {
+                            if !x.removed(v) {
+                                self.viewer = None;
+                            }
+                        }
+                        self.toast(&ctx, if v.len() == 1 { "Enviado a la papelera".into() } else { format!("{} archivos en la papelera", v.len()) }, ic::TRASH);
+                    } else {
+                        if let Some(x) = &mut self.viewer {
+                            x.need_load = true;
+                        }
+                        self.toast(&ctx, "No se pudo enviar a la papelera", ic::WARN);
+                    }
+                }
+            }
+            Dialog::Settings => {
+                label(ui.painter(), pos2(r.left() + 26.0, r.top() + 32.0), "Ajustes", semi(20.0), th.text, 300.0);
+                if ibtn(ui, &th, Rect::from_center_size(pos2(r.right() - 30.0, r.top() + 32.0), vec2(32.0, 32.0)), "cfgx", ic::CLOSE, "", Btn { size: 11.0, ..Default::default() }).clicked() {
+                    keep = false;
+                }
+                let body = Rect::from_min_max(pos2(r.left() + 26.0, r.top() + 60.0), r.max - vec2(14.0, 14.0));
+                ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                    ui.set_clip_rect(body);
+                    ScrollArea::vertical().id_salt("cfg").auto_shrink(false).show(ui, |ui| {
+                        ui.set_width(body.width() - 14.0);
+                        self.settings_body(ui);
+                    });
+                });
+            }
+        }
+        if keep && self.dialog.is_none() {
+            self.dialog = Some(d);
+        } else if matches!(d, Dialog::Settings) {
+            self.set.save();
+        }
+    }
+
+    fn settings_body(&mut self, ui: &mut Ui) {
+        let th = self.th;
+        let head = |ui: &mut Ui, s: &str| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(s).font(semi(14.0)).color(th.accent));
+            ui.add_space(2.0);
+        };
+        let row = |ui: &mut Ui, a: &str, b: &str| -> Rect {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if b.is_empty() { 34.0 } else { 44.0 }), Sense::hover());
+            let y = if b.is_empty() { r.center().y } else { r.top() + 14.0 };
+            label(ui.painter(), pos2(r.left(), y), a, reg(13.5), th.text, r.width() - 250.0);
+            label(ui.painter(), pos2(r.left(), r.top() + 32.0), b, reg(11.5), th.sub, r.width() - 60.0);
+            r
+        };
+        let right = |r: Rect, w: f32| Rect::from_min_max(pos2(r.right() - w, r.center().y - 16.0), pos2(r.right(), r.center().y + 16.0));
+        head(ui, "Apariencia");
+        let r = row(ui, "Tema", "");
+        if let Some(i) = segments(ui, &th, right(r, 240.0), Id::unique("tema3"), &["Sistema", "Claro", "Oscuro"], self.set.theme as usize, semi(12.5), &[]) {
+            self.set.theme = i as u8;
+        }
+        let r = row(ui, "Fondo en oscuro", "Lo dibuja Windows: no gasta más por ser cristalino");
+        if let Some(i) = segments(ui, &th, right(r, 240.0), Id::unique("vidrio"), &["Cristal", "Suave", "Sólido"], self.set.glass.min(2) as usize, semi(12.5), &["Deja ver, desenfocado, lo que hay detrás", "Toma sólo el color del fondo de escritorio", "Sin transparencia"]) {
+            self.set.glass = i as u8;
+        }
+        let r = row(ui, "Color", "");
+        let n = theme::TINTS.len() as f32;
+        for (k, (name, h, c)) in theme::TINTS.iter().enumerate() {
+            let o = pos2(r.right() - 13.0 - (n - 1.0 - k as f32) * 29.0, r.center().y);
+            let resp = ui.interact(Rect::from_center_size(o, vec2(28.0, 30.0)), Id::unique(("tinte", k)), Sense::click());
+            let on = (self.set.hue - h).abs() < 0.5 && (self.set.chroma - c).abs() < 0.01;
+            let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || on, 0.12);
+            let col = theme::tint_by(if th.dark > 0.5 { rgbc(0xb9a3ff) } else { rgbc(0x7d5fe6) }, *h, *c);
+            ui.painter().circle_filled(o, 8.5 + t, col);
+            if on {
+                ui.painter().circle_stroke(o, 12.5, Stroke::new(1.6, col));
+            }
+            if resp.clicked() {
+                (self.set.hue, self.set.chroma) = (*h, *c);
+            }
+            resp.on_hover_text(*name);
+        }
+        let r = row(ui, "Tono", "");
+        let q = right(r, 240.0);
+        // la franja enseña a qué color lleva cada punto
+        let (a, b) = (q.left() + 8.0, q.right() - 8.0);
+        let mut m = Mesh::default();
+        for i in 0..=36u32 {
+            let t = i as f32 / 36.0;
+            let col = theme::tint_by(rgbc(0x9a80f2), t * 360.0, self.set.chroma.max(0.35));
+            for y in [-3.0, 3.0] {
+                m.colored_vertex(pos2(a + (b - a) * t, q.center().y + y), col);
+            }
+            if i > 0 {
+                m.add_triangle(i * 2 - 2, i * 2 - 1, i * 2);
+                m.add_triangle(i * 2 - 1, i * 2, i * 2 + 1);
+            }
+        }
+        ui.painter().add(Shape::mesh(m));
+        let resp = ui.interact(q, Id::unique("tono"), Sense::click_and_drag());
+        if let (true, Some(p)) = (resp.is_pointer_button_down_on() || resp.dragged(), resp.interact_pointer_pos()) {
+            self.set.hue = ((p.x - a) / (b - a)).clamp(0.0, 1.0) * 359.0;
+        }
+        let k = pos2(a + (b - a) * self.set.hue / 359.0, q.center().y);
+        ui.painter().circle(k, 8.0, th.accent, Stroke::new(2.0, Color32::WHITE));
+        let r = row(ui, "Intensidad", "");
+        slider(ui, &th, right(r, 240.0).shrink2(vec2(8.0, 0.0)), Id::unique("fuerza"), &mut self.set.chroma, 0.0, 1.5, 1.0);
+        head(ui, "Biblioteca");
+        let r = row(ui, "Ignorar imágenes pequeñas", "Oculta iconos y recortes por debajo de este peso");
+        let q = right(r, 200.0);
+        let mut v = self.set.min_kb as f32;
+        let s = slider(ui, &th, Rect::from_min_max(q.min, pos2(q.right() - 60.0, q.bottom())), Id::unique("minkb"), &mut v, 0.0, 200.0, 12.0);
+        self.set.min_kb = v as u32;
+        ui.painter().text(q.right_center(), Align2::RIGHT_CENTER, format!("{} KB", v as u32), semi(12.5), th.text);
+        let mut re = s.drag_stopped() || s.clicked();
+        let r = row(ui, "Incluir carpetas del sistema, juegos y ocultas", "Windows, Archivos de programa, AppData, Steam…");
+        re |= toggle(ui, &th, r, Id::unique("sis"), &mut self.set.system);
+        let r = row(ui, "Volver a explorar los discos", &format!("{} elementos · última pasada en {} s · los cambios se detectan solos", miles(self.lib.items.len()), format!("{:.1}", self.scan_secs).replace('.', ",")));
+        let (b, _) = tbtn(ui, &th, pos2(r.right() - 112.0, r.center().y - 15.0), 30.0, "resc", ic::REFRESH, "Explorar", Btn::default());
+        re |= b.clicked();
+        if !self.set.hidden.is_empty() {
+            ui.label(RichText::new("Carpetas ocultas").font(semi(12.5)).color(th.text));
+            let mut del = None;
+            for (i, h) in self.set.hidden.iter().enumerate() {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                label(ui.painter(), pos2(r.left() + 10.0, r.center().y), h, reg(12.5), th.sub, r.width() - 60.0);
+                if ibtn(ui, &th, Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(26.0, 26.0)), &format!("hid{i}"), ic::CLOSE, "Volver a mostrar", Btn { size: 9.0, ..Default::default() }).clicked() {
+                    del = Some(i);
+                }
+            }
+            if let Some(i) = del {
+                self.set.hidden.remove(i);
+                re = true;
+            }
+        }
+        if re {
+            self.rescan();
+        }
+        head(ui, "Aplicación predeterminada");
+        let (n, m) = *self.assoc.get_or_insert_with(winutil::associated);
+        let r = row(ui, "Abrir fotos y videos con Liv", &if n >= m { "Ya es la predeterminada en todos los formatos".to_string() } else { format!("{n} de {m} formatos. En la ventana de Windows, pulsa cada uno y elige Liv") });
+        let (b, _) = tbtn(ui, &th, pos2(r.right() - 122.0, r.center().y - 15.0), 30.0, "pred", ic::CHECK, "Configurar", Btn::default());
+        if b.clicked() {
+            winutil::register();
+            winutil::open_defaults();
+            self.assoc = None;
+        }
+        head(ui, "Reproducción");
+        let r = row(ui, "Calidad de imagen del video", "Baja si tu equipo se queda corto");
+        if let Some(i) = segments(ui, &th, right(r, 290.0), Id::unique("cal"), &["Eficiente", "Media", "Alta", "Máxima"], self.set.quality as usize, semi(12.0), &[]) {
+            self.set.quality = i as u8;
+            self.apply_all_video();
+        }
+        let r = row(ui, "Decodificar con la tarjeta gráfica", "Menos consumo y sin saltos en 4K");
+        if toggle(ui, &th, r, Id::unique("hw"), &mut self.set.hwdec) {
+            self.apply_all_video();
+        }
+        let r = row(ui, "Continuar donde lo dejé", "");
+        toggle(ui, &th, r, Id::unique("rem"), &mut self.set.remember);
+        let r = row(ui, "Pasar al siguiente al terminar", "");
+        toggle(ui, &th, r, Id::unique("aut"), &mut self.set.autonext);
+        head(ui, "Atajos");
+        for (a, b) in [
+            ("Clic · Intro", "Abrir"),
+            ("Ctrl/Mayús + clic, arrastrar", "Seleccionar varios"),
+            ("Ctrl + rueda", "Tamaño de miniaturas · zoom del video"),
+            ("M4 · M5 del ratón, Alt + ← →", "Atrás · adelante"),
+            ("Ctrl + F", "Buscar"),
+            ("L", "Favorito"),
+            ("F · doble clic", "Pantalla completa"),
+            ("Espacio", "Reproducir o pausar · presentación de fotos"),
+            ("← →", "Foto anterior o siguiente · ±5 s en video (Mayús ±1, Ctrl ±60)"),
+            ("Re Pág · Av Pág", "Archivo anterior o siguiente"),
+            ("↑ ↓ · rueda", "Volumen en video · zoom en fotos (rueda)"),
+            ("[ ] · Retroceso", "Velocidad · normal"),
+            (", .", "Cuadro a cuadro"),
+            ("A", "Repetir tramo A–B"),
+            ("S", "Capturar cuadro"),
+            ("V · B", "Cambiar subtítulo · pista de audio"),
+            ("R · H", "Girar · voltear"),
+            ("E", "Editar la foto"),
+            ("I", "Detalles"),
+        ] {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            label(ui.painter(), pos2(r.left(), r.center().y), a, semi(12.5), th.text, 190.0);
+            label(ui.painter(), pos2(r.left() + 200.0, r.center().y), b, reg(12.5), th.sub, r.width() - 200.0);
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("Liv {} · motor mpv/FFmpeg · miniaturas guardadas: {}", env!("CARGO_PKG_VERSION"), tamano(self.thumbs.cache_size()))).font(reg(11.5)).color(th.sub));
+        ui.add_space(10.0);
+    }
+
+    fn toast_ui(&mut self, ui: &Ui, full: Rect) {
+        let Some((s, t0, ico)) = &self.toast else { return };
+        let th = self.th;
+        let t = (ui.input(|i| i.time) - t0) as f32;
+        if t > 2.8 {
+            self.toast = None;
+            return;
+        }
+        let k = ease_out(t / 0.25) * (1.0 - ((t - 2.5) / 0.3).clamp(0.0, 1.0));
+        let mut p = ui.painter().clone();
+        p.set_opacity(k);
+        let g = elide(&p, s, semi(13.0), th.text, full.width() - 120.0);
+        let w = g.size().x + 60.0;
+        let r = Rect::from_center_size(pos2(full.center().x, full.bottom() - 118.0 + (1.0 - k) * 14.0), vec2(w, 40.0));
+        shadow(&p, r, 20, 24, th.shadow);
+        p.rect(r, 20.0, th.pop, Stroke::new(1.0, th.line), StrokeKind::Outside);
+        p.text(pos2(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, ico, icon(15.0), th.accent);
+        p.galley(pos2(r.left() + 42.0, r.center().y - g.size().y / 2.0), g, th.text);
+        ui.ctx().request_repaint_after_secs(if t < 0.3 || t > 2.4 { 0.0 } else { 0.1 });
+    }
+
+    // ------------------------------------------------------------ guion de prueba
+
+    fn demo(&mut self, ctx: &Context) {
+        let Some(mut d) = self.demo.take() else { return };
+        d.frames.push(d.last.elapsed().as_secs_f32() * 1000.0);
+        d.last = Instant::now();
+        let el = d.start.elapsed().as_secs_f64();
+        while d.steps.first().map_or(false, |s| s.0 <= el) {
+            let (_, c) = d.steps.remove(0);
+            let (a, b) = c.split_once(' ').unwrap_or((&c, ""));
+            let num = b.parse::<f32>().unwrap_or(0.0);
+            match a {
+                "foto" => {
+                    let f = b.to_string();
+                    ctx.send_viewport_cmd(ViewportCommand::Screenshot(ScreenshotCallback::new(move |r| {
+                        let i: Arc<ColorImage> = r;
+                        let rgb: Vec<u8> = i.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+                        let [w, h] = i.resolution();
+                        let _ = jpeg_encoder::Encoder::new_file(&f, 92).map(|e| e.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb));
+                    })));
+                }
+                "tema" => self.set.theme = num as u8,
+                "modo" => self.set.layout = num as u8,
+                "baja" => self.target += num,
+                "info" => self.set.info = num > 0.0,
+                "abre" => self.open_at(ctx, num as usize, None),
+                "nombre" => {
+                    if let Some(i) = self.list.iter().position(|&i| &*self.lib.items[i as usize].name == b) {
+                        self.open_at(ctx, i, None);
+                    } else {
+                        eprintln!("no está: {b}");
+                    }
+                }
+                "cierra" => self.viewer = None,
+                "ajustes" => self.dialog = if num > 0.0 { Some(Dialog::Settings) } else { None },
+                "carpetas" => self.go(Source::Browse(b.replace('/', "\\"))),
+                "momentos" => self.go(Source::Moments),
+                "albumes" => self.go(Source::Albums),
+                "smart" => self.go(Source::Smart(num as u8)),
+                "todo" => self.go(Source::All),
+                "menu" => {
+                    let p = self.lib.path(self.list[0]);
+                    self.media_menu(ctx, pos2(500.0, 200.0), vec![p], true);
+                }
+                "nomenu" => self.menu = None,
+                "sel" => {
+                    self.sel = self.lay_ids.iter().take(num as usize).copied().collect();
+                }
+                "busca" => {
+                    self.query = b.into();
+                    self.reset_view();
+                }
+                "panel" => {
+                    if let Some(v) = &mut self.viewer {
+                        v.tab = if num < 0.0 { None } else { Some(num as u8) };
+                    }
+                }
+                "mpv" => {
+                    if let Some(p) = &self.player {
+                        p.mpv.cmd_async(&b.split(' ').collect::<Vec<_>>());
+                    }
+                }
+                "prop" => {
+                    for k in b.split(' ') {
+                        eprintln!("  {k} = {}", self.player.as_ref().map_or("(sin motor)".into(), |p| p.mpv.get(k).unwrap_or_default()));
+                    }
+                }
+                "mide0" => d.frames.clear(),
+                "mide" => {
+                    let mut f = d.frames.clone();
+                    f.sort_by(f32::total_cmp);
+                    if !f.is_empty() {
+                        eprintln!("{b}: {} cuadros, mediana {:.1} ms, p99 {:.1} ms, máx {:.1} ms", f.len(), f[f.len() / 2], f[f.len() * 99 / 100], f[f.len() - 1]);
+                    }
+                }
+                "estado" => eprintln!("[{b}] visor {:?} · ratón {:?} encima {:?} pulsado {} ·orden {} {} · grupo {} · grupos {:?} · tarjetas {} · menú {} · fuente {:?} · primeros {:?}\nlista {} · pendientes {} · hechas {} · texturas {} · error {:?} {:?}", self.viewer.as_ref().map(|v| split_path(v.path()).1.to_string()), ctx.input(|i| i.pointer.latest_pos()), ctx.interaction_snapshot(|s| s.hovered.len()), ctx.input(|i| i.pointer.any_down()), self.set.sort, self.set.desc, self.set.group, self.lay.heads.iter().take(4).map(|h| &h.label).collect::<Vec<_>>(), self.cards.len(), self.menu.is_some(), self.source, self.list.iter().take(3).map(|&i| &self.lib.items[i as usize].name).collect::<Vec<_>>(), self.list.len(), self.thumbs.pending(), self.thumbs.made.load(std::sync::atomic::Ordering::Relaxed), self.thumbs.slots.len(), self.player_err, self.player.as_ref().and_then(|p| p.error.clone().or(p.render_error()))),
+                // cuántos archivos de un formato se pueden leer, sin mostrarlos
+                "lee" => {
+                    let v: Vec<String> = (0..self.lib.items.len()).filter(|&i| self.lib.items[i].name.to_ascii_lowercase().ends_with(b)).map(|i| self.lib.path(i as u32)).collect();
+                    let (mut ok, mut n, t) = (0, 0, std::time::Instant::now());
+                    let (mut big, mut bad) = (0u64, vec![]);
+                    for p in v.iter().step_by((v.len() / 25).max(1)).take(25) {
+                        n += 1;
+                        let t1 = Instant::now();
+                        let r = crate::decode::decode(std::path::Path::new(p), 1920);
+                        if t1.elapsed().as_secs_f32() > 1.0 {
+                            eprintln!("  lento {:.1} s, leído {}: {p}", t1.elapsed().as_secs_f32(), r.is_some());
+                        }
+                        match r {
+                            Some(d) => (ok, big) = (ok + 1, big.max(d.w as u64 * d.h as u64)),
+                            None => bad.push(std::fs::metadata(p).map_or(0, |m| m.len())),
+                        }
+                    }
+                    eprintln!("{b}: hay {}, probados {n}, leídos {ok}, {:.0} ms c/u, mayor {} MP, fallidos (bytes) {bad:?}", v.len(), t.elapsed().as_millis() as f32 / n.max(1) as f32, big / 1_000_000);
+                }
+                "tecla" => {
+                    let (n, m) = b.split_once('+').map_or((b, Modifiers::NONE), |(m, k)| (k, if m == "ctrl" { Modifiers::COMMAND } else if m == "alt" { Modifiers::ALT } else { Modifiers::SHIFT }));
+                    if let Some(key) = Key::from_name(n) {
+                        for pressed in [true, false] {
+                            self.inject.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: m });
+                        }
+                    } else {
+                        eprintln!("tecla desconocida: {n}");
+                    }
+                }
+                "raton" | "clic" | "clicd" | "m4" | "m5" => {
+                    let q: Vec<f32> = b.split(' ').filter_map(|x| x.parse().ok()).collect();
+                    let pos = pos2(q[0], q[1]);
+                    self.inject.push(Event::PointerMoved(pos));
+                    if a != "raton" {
+                        let button = match a {
+                            "clic" => PointerButton::Primary,
+                            "m4" => PointerButton::Extra1,
+                            "m5" => PointerButton::Extra2,
+                            _ => PointerButton::Secondary,
+                        };
+                        self.inject2 = [true, false].map(|pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }).into();
+                    }
+                }
+                // "muestra N": intenta la miniatura de N fotos y N/6 videos al azar y cuenta fallos por formato
+                "muestra" => {
+                    let t = Instant::now();
+                    let pick = |k: Kind, n: usize| -> Vec<String> {
+                        let v: Vec<u32> = (0..self.lib.items.len() as u32).filter(|&i| self.lib.items[i as usize].kind == k).collect();
+                        (0..n.min(v.len())).map(|j| self.lib.path(v[(j * 7919 + 13) * 104729 % v.len()])).collect()
+                    };
+                    let bad = |p: &str| {
+                        use std::io::Read;
+                        let mut b = [0u8; 16];
+                        let r = std::fs::File::open(p).and_then(|mut f| f.read(&mut b));
+                        eprintln!("  FALLA {} {:?} {} | {}", ext_of(p), r.map_err(|e| e.to_string()), b.map(|x| if x.is_ascii_graphic() { (x as char).to_string() } else { format!("<{x:02x}>") }).concat(), p);
+                    };
+                    let ph = pick(Kind::Photo, num as usize);
+                    let r = par(ph.len().max(4000), |r| r.filter(|&i| i < ph.len() && crate::decode::decode(std::path::Path::new(&ph[i]), 512).is_none()).collect::<Vec<_>>()).concat();
+                    eprintln!("fotos {} fallan {} · {:.0} s", ph.len(), r.len(), t.elapsed().as_secs_f32());
+                    r.iter().for_each(|&i| bad(&ph[i]));
+                    let vi = pick(Kind::Video, num as usize / 6);
+                    let mut g = crate::mpv::Grabber::new(4).unwrap();
+                    let (mut f, mut slow) = (vec![], 0.0f32);
+                    for p in &vi {
+                        let t = Instant::now();
+                        if g.grab(p, 0.12, true, 512).or_else(|| g.grab(p, 0.0, false, 512)).is_none() {
+                            f.push(p);
+                        }
+                        g.close();
+                        slow = slow.max(t.elapsed().as_secs_f32());
+                    }
+                    eprintln!("videos {} fallan {} · más lento {slow:.1} s · total {:.0} s", vi.len(), f.len(), t.elapsed().as_secs_f32());
+                    f.iter().for_each(|p| bad(p));
+                }
+                "top" => {
+                    let mut h: std::collections::HashMap<String, usize> = Default::default();
+                    for it in &self.lib.items {
+                        let d = &self.lib.dirs[it.dir as usize];
+                        *h.entry(d.split('\\').take(num.max(2.0) as usize).collect::<Vec<_>>().join("\\")).or_default() += 1;
+                    }
+                    let mut v: Vec<_> = h.into_iter().collect();
+                    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+                    v.iter().take(22).for_each(|(d, n)| eprintln!("{n:7}  {d}"));
+                }
+                "edicion" => eprintln!("[{b}] {}", self.viewer.as_ref().and_then(|v| v.edit.as_ref()).map_or("sin editar".into(), |e| e.state())),
+                "pulsa" | "suelta" => {
+                    let q: Vec<f32> = b.split(' ').filter_map(|x| x.parse().ok()).collect();
+                    let pos = pos2(q[0], q[1]);
+                    self.inject.push(Event::PointerMoved(pos));
+                    self.inject2 = vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: a == "pulsa", modifiers: Modifiers::NONE }];
+                }
+                "fin" => ctx.send_viewport_cmd(ViewportCommand::Close),
+                _ => eprintln!("paso desconocido: {c}"),
+            }
+        }
+        ctx.request_repaint_after_secs(0.02);
+        self.demo = Some(d);
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn raw_input_hook(&mut self, _: &Context, raw: &mut egui::RawInput) {
+        if self.demo.is_some() {
+            // el ratón de verdad no debe cruzarse con el del guion
+            raw.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::MouseWheel { .. } | Event::MouseMoved(_)));
+            if self.inject.is_empty() && !self.inject2.is_empty() {
+                raw.events.push(self.inject2.remove(0));
+            }
+            raw.events.append(&mut self.inject);
+        }
+        // Los laterales se atienden al pulsar y no llegan a la interfaz: así no cuentan como arrastre ni
+        // dependen de que el ratón esté quieto
+        let side = &mut self.side;
+        raw.events.retain(|e| match e {
+            Event::PointerButton { button: PointerButton::Extra1, pressed, .. } => {
+                side.0 |= pressed;
+                false
+            }
+            Event::PointerButton { button: PointerButton::Extra2, pressed, .. } => {
+                side.1 |= pressed;
+                false
+            }
+            _ => true,
+        });
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let full = ui.max_rect();
+        if !self.cornered {
+            if let Some(h) = winutil::hwnd() {
+                winutil::round_corners(h);
+                self.hwnd = Some(h);
+                self.cornered = true;
+                eprintln!("ventana lista a los {:.0} ms", self.t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        // tema con transición
+        let dark = match self.set.theme {
+            1 => false,
+            2 => true,
+            _ => ctx.input(|i| i.raw.system_theme).map_or(true, |t| t == egui::Theme::Dark),
+        };
+        let first = self.lay_key.2 == 9;
+        let t = ctx.animate_bool_with_time(Id::unique("tema-t"), dark, if first { 0.0 } else { 0.28 });
+        theme::set_tint(self.set.hue, self.set.chroma);
+        // el cristal sólo se pide cuando se va a ver: ni en claro ni con una foto o un video encima
+        let hidden = self.viewer.as_ref().map_or(false, |v| v.covers(ctx.input(|i| i.time)));
+        let want = (if dark && !hidden { self.set.glass.min(2) } else { 2 }, dark);
+        if self.glass != Some(want) {
+            if let Some(h) = self.hwnd {
+                self.no_glass = !winutil::material(h, want.0, dark) && want.0 < 2;
+                self.glass = Some(want);
+            }
+        }
+        let mut night = theme::Theme::dark();
+        if self.set.glass > 1 || self.no_glass {
+            night = night.solid();
+        }
+        let th = theme::Theme::mix(&theme::Theme::light(), &night, t);
+        if th.dark != self.th.dark || th.accent != self.th.accent || first {
+            th.style(&ctx);
+        }
+        self.th = th;
+
+        let t0 = Instant::now();
+        let mut laps = vec![];
+        let mut lap = |n: &'static str| laps.push((n, t0.elapsed().as_secs_f32() * 1e3));
+        self.thumbs.poll(&ctx, &mut self.learned);
+        lap("miniaturas");
+        self.drain(&ctx);
+        lap("mensajes");
+        self.pump_player(&ctx);
+        lap("motor");
+        self.demo(&ctx);
+        lap("guion");
+        // Alt+flechas y la tecla «atrás» que envían algunos ratones hacen lo mismo que los botones laterales
+        let (kb, kf) = ctx.input_mut(|i| (i.consume_key(Modifiers::ALT, Key::ArrowLeft) | i.consume_key(Modifiers::NONE, Key::BrowserBack), i.consume_key(Modifiers::ALT, Key::ArrowRight)));
+        let (mb, mf) = std::mem::take(&mut self.side);
+        if mb || kb {
+            self.back(&ctx);
+        }
+        if mf || kf {
+            self.forward(&ctx);
+        }
+        if self.dirty {
+            self.refilter();
+        }
+        lap("filtro");
+        let drop: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path().to_str().map(String::from)).collect());
+        if let Some(f) = drop.first() {
+            let sub = drop.len() == 1 && ["srt", "ass", "ssa", "vtt", "sub", "sup"].iter().any(|e| ext_of(f).eq_ignore_ascii_case(e));
+            match (&self.player, sub && self.viewer.is_some()) {
+                (Some(p), true) => p.mpv.cmd_async(&["sub-add", f, "select"]),
+                _ => self.open_files(&ctx, f.clone(), drop.clone()),
+            }
+        }
+
+        let covered = self.viewer.as_ref().map_or(false, |v| v.covers(ctx.input(|i| i.time)));
+        if !covered {
+            backdrop(ui.painter(), full, &self.th.back);
+            let live = self.viewer.is_none();
+            let tb = Rect::from_min_size(full.min, vec2(full.width(), 48.0));
+            let sw = 226.0 * ctx.animate_bool_with_time_and_easing(Id::unique("lado-t"), self.set.sidebar && full.width() > 620.0, 0.22, |t| ease_out(t));
+            let main = Rect::from_min_max(pos2(full.left() + sw.max(8.0), tb.bottom()), full.max - vec2(8.0, 8.0));
+            if sw > 1.0 {
+                let r = Rect::from_min_max(pos2(full.left() + sw - 226.0, tb.bottom()), pos2(full.left() + sw, full.bottom()));
+                self.sidebar(ui, r);
+            }
+            shadow(ui.painter(), main, 14, 18, self.th.shadow.gamma_multiply(0.45));
+            ui.painter().rect(main, 14.0, self.th.panel, Stroke::new(1.0, self.th.line), StrokeKind::Outside);
+            self.titlebar(ui, tb);
+            let iw = 270.0 * ctx.animate_bool_with_time_and_easing(Id::unique("info-t"), self.set.info && !self.only_cards() && main.width() > 640.0, 0.22, |t| ease_out(t));
+            let hd = Rect::from_min_size(main.min + vec2(18.0, 6.0), vec2(main.width() - 32.0, 48.0));
+            self.header(ui, hd);
+            let g = Rect::from_min_max(pos2(main.left() + 16.0, hd.bottom() + 2.0), pos2(main.right() - 2.0 - iw, main.bottom() - 2.0));
+            self.grid(ui, g, live);
+            if iw > 30.0 {
+                self.info_panel(ui, Rect::from_min_max(pos2(main.right() - iw, hd.bottom()), main.max));
+            }
+        }
+        if self.viewer.is_some() {
+            self.viewer_ui(ui, full);
+        }
+        lap("galería");
+        if self.demo.is_some() && laps.last().unwrap().1 > 14.0 && std::env::var_os("LIV_PERFIL").is_some() {
+            eprintln!("cuadro lento: {laps:.1?}");
+        }
+        self.dialog_ui(ui, full);
+        self.menu_ui(ui, full);
+        self.toast_ui(ui, full);
+        self.frame_edges(ui, full);
+        if first {
+            self.lay_key.2 = 8;
+        }
+        ctx.input(|i| {
+            if let (Some(r), Some(false), false) = (i.viewport().inner_rect, i.viewport().maximized, i.viewport().fullscreen.unwrap_or(false) || self.pip.is_some()) {
+                self.set.win = [r.width(), r.height()];
+            }
+            self.set.maximized = i.viewport().maximized.unwrap_or(false);
+        });
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.remember_pos();
+        self.set.save();
+        if self.lib_dirty.is_some() {
+            let _ = self.lib.save(&data_dir().join("indice.bin"));
+        }
+        winutil::keep_awake(false);
+        anota(&format!("cerrada tras {:.1} s ({})", self.t0.elapsed().as_secs_f32(), if self.asked_close { "botón cerrar" } else { "desde fuera: Alt+F4, barra de tareas o Windows" }));
+        // Todo está guardado. Salida directa: la normal ejecuta la limpieza de cada DLL con los hilos ya
+        // muertos, y ahí mpv o el controlador de video pueden quedarse esperando para siempre.
+        winutil::quit();
+    }
+}
+
+pub fn rgbc(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+pub fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+
+/// Minúsculas y sin tildes, para buscar y ordenar.
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| c.to_lowercase())
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Recorte centrado para llenar un marco de otra proporción.
+pub fn cover(img: f32, frame: f32, zoom: f32) -> Rect {
+    let (w, h) = if img > frame { (frame / img, 1.0) } else { (1.0, img / frame) };
+    Rect::from_center_size(pos2(0.5, 0.5), vec2(w, h) / zoom)
+}
+
+pub fn spinner(p: &Painter, c: Pos2, r: f32, col: Color32, t: f64) {
+    let n = 26;
+    let a0 = t as f32 * 5.0;
+    let pts: Vec<Pos2> = (0..=n).map(|i| c + Vec2::angled(a0 + i as f32 / n as f32 * 4.4) * r).collect();
+    p.add(Shape::line(pts, Stroke::new((r * 0.24).max(1.8), col)));
+}

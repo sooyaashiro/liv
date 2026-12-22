@@ -1,0 +1,66 @@
+<p align="center"><img src="assets/icono.png" width="128" alt="Icono de Liv: una flor de loto de cristal lavanda"></p>
+<h1 align="center">Liv</h1>
+<p align="center">Galería, reproductor y editor de fotos para Windows. Rápida, en Rust, con acento lavanda.</p>
+
+![La galería en modo claro](capturas/claro.jpg)
+
+| Modo oscuro | Editor |
+| --- | --- |
+| ![La galería en modo oscuro](capturas/oscuro.jpg) | ![El editor con sus filtros](capturas/editor.jpg) |
+
+*Las imágenes de las capturas son dibujos generados para las pruebas.*
+
+## Qué hace
+
+- **Galería de toda la PC.** Explora los discos, guarda un índice y la siguiente vez abre al instante. Muro de fotos, momentos por mes, álbumes automáticos y carpetas; ordenar, agrupar y buscar («marzo 2024»).
+- **Reproductor de video y audio** sobre [libmpv](https://mpv.io): casi cualquier formato, decodificación por la gráfica, HDR, subtítulos, pistas de audio, ecualizador, repetición A–B, cuadro a cuadro y ventana flotante.
+- **Muchos formatos de imagen:** JPEG, PNG, WebP, HEIC, AVIF, JPEG XL, TIFF, PSD, SVG, RAW de cámara y más. Algunos dependen de los códecs instalados en Windows.
+- **Editor básico:** recortar, enderezar, girar, mejora automática, luz, color, nitidez, viñeta y once filtros. Guarda una copia o reemplaza el original, que va a la papelera.
+- **Aspecto:** claro, u oscuro con fondo de cristal; color, tono e intensidad a elegir.
+
+## Privacidad
+
+El código de Liv no hace conexiones a internet: no hay cuentas, telemetría ni actualizaciones automáticas. El índice, las miniaturas y los ajustes se quedan en `%LOCALAPPDATA%\Liv`.
+
+## Compilar
+
+Hace falta Windows 10 u 11 de 64 bits. El fondo de cristal necesita Windows 11 22H2 o posterior.
+
+1. Instala [Rust](https://rustup.rs) con `x86_64-pc-windows-gnu` y pon [w64devkit](https://github.com/skeeto/w64devkit) en el `PATH`.
+2. Compila:
+
+   ```powershell
+   .\compilar.ps1
+   ```
+
+3. Copia `libmpv-2.dll` (por ejemplo, de [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild/releases), paquete `mpv-dev-x86_64`) junto a `target\release\liv.exe`. Sin ella la galería funciona, pero no los videos ni algunos formatos de imagen.
+
+Las pruebas se pasan con `.\compilar.ps1 test`.
+
+## Atajos principales
+
+| Tecla | Acción |
+| --- | --- |
+| `←` `→` | Anterior y siguiente · ±5 s en video |
+| `Espacio` | Presentación · reproducir o pausar |
+| `E` | Editar la foto |
+| `F` | Pantalla completa |
+| `L` · `I` · `Supr` | Favorito · detalles · papelera |
+| `M4` / `M5`, `Alt`+flechas | Atrás y adelante |
+
+La lista completa está en Ajustes.
+
+## Código
+
+| Archivo | Contenido |
+| --- | --- |
+| `src/app.rs`, `src/albums.rs`, `src/layout.rs` | Ventana, galería y álbumes |
+| `src/viewer.rs`, `src/mpv.rs` | Visor y motor de video |
+| `src/editor.rs`, `src/edit.rs` | Interfaz y motor de edición |
+| `src/scan.rs`, `src/model.rs`, `src/thumbs.rs` | Exploración, índice y miniaturas |
+| `src/decode.rs`, `src/probe.rs` | Lectura de imágenes y EXIF |
+| `diseno/` | Icono: documentos de VectorCraft y el guion que los dibuja |
+
+## Licencia
+
+El código de Liv es [MIT](LICENSE). libmpv no se incluye: tiene su propia licencia (LGPL o GPL según la compilación) y, si repartes Liv junto con una compilación GPL, el conjunto se rige por la GPL.

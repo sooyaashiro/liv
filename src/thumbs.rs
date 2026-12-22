@@ -1,0 +1,404 @@
+//! Miniaturas: caché en disco, grupo de hilos por prioridad y texturas con límite de memoria.
+use crate::model::*;
+use crate::{decode, mpv};
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::os::windows::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+
+pub const SIDE: u32 = 400;
+const MAX_TEX: usize = 520;
+
+#[derive(Clone, Copy)]
+struct Rec {
+    off: u64,
+    len: u32,
+    w: u32,
+    h: u32,
+    dur: f32,
+}
+
+struct Disk {
+    data: std::fs::File,
+    idx: std::fs::File,
+    map: HashMap<u64, Rec>,
+    end: u64,
+}
+
+impl Disk {
+    fn open() -> Option<Disk> {
+        let d = data_dir();
+        let o = |n: &str| std::fs::OpenOptions::new().read(true).append(true).create(true).open(d.join(n)).ok();
+        let (data, idx) = (o("miniaturas.bin")?, o("miniaturas.idx")?);
+        let end = data.metadata().ok()?.len();
+        let b = std::fs::read(d.join("miniaturas.idx")).ok()?;
+        let mut map = HashMap::with_capacity(b.len() / 32);
+        for r in b.chunks_exact(32) {
+            let u4 = |i: usize| u32::from_le_bytes(r[i..i + 4].try_into().unwrap());
+            let u8_ = |i: usize| u64::from_le_bytes(r[i..i + 8].try_into().unwrap());
+            let rec = Rec { off: u8_(8), len: u4(16), w: u4(20), h: u4(24), dur: f32::from_bits(u4(28)) };
+            // los que fallaron otra vez se reintentan: el disco pudo estar ocupado
+            if rec.len > 0 && rec.off + rec.len as u64 <= end {
+                map.insert(u8_(0), rec);
+            }
+        }
+        Some(Disk { data, idx, map, end })
+    }
+    fn put(&mut self, key: u64, jpg: &[u8], w: u32, h: u32, dur: f32) {
+        if self.data.write_all(jpg).is_err() {
+            return;
+        }
+        // otra ventana puede estar escribiendo a la vez: la posición real, tras escribir, manda
+        use std::io::Seek;
+        self.end = self.data.stream_position().unwrap_or(self.end + jpg.len() as u64);
+        let r = Rec { off: self.end - jpg.len() as u64, len: jpg.len() as u32, w, h, dur };
+        let mut b = Vec::with_capacity(32);
+        b.extend(key.to_le_bytes());
+        b.extend(r.off.to_le_bytes());
+        b.extend(r.len.to_le_bytes());
+        b.extend(w.to_le_bytes());
+        b.extend(h.to_le_bytes());
+        b.extend(dur.to_le_bytes());
+        let _ = self.idx.write_all(&b);
+        self.map.insert(key, r);
+    }
+}
+
+#[derive(Clone)]
+pub struct Req {
+    pub key: u64,
+    pub path: String,
+    pub video: bool,
+}
+
+struct Done {
+    key: u64,
+    path: String,
+    img: Option<ColorImage>,
+    w: u32,
+    h: u32,
+    dur: f32,
+}
+
+#[derive(Default)]
+struct Queue {
+    any: VecDeque<Req>,
+    video: VecDeque<Req>,
+    wanted: HashSet<u64>,
+    busy: HashSet<u64>,
+}
+
+struct Shared {
+    q: Mutex<Queue>,
+    cv: Condvar,
+    disk: Mutex<Option<Disk>>,
+}
+
+pub struct Slot {
+    pub tex: Option<TextureHandle>,
+    pub avg: Color32,
+    pub born: f64,
+    used: u64,
+}
+
+pub struct Thumbs {
+    sh: Arc<Shared>,
+    rx: Receiver<Done>,
+    pub slots: HashMap<u64, Slot>,
+    ready: VecDeque<Done>,
+    frame: u64,
+    last: Vec<u64>,
+    pub made: Arc<AtomicU64>,
+}
+
+/// Lo que se aprende al decodificar: (ruta, ancho, alto, duración).
+pub type Learned = (String, u32, u32, f32);
+
+pub fn encode(img: &ColorImage) -> Vec<u8> {
+    let [w, h] = img.resolution();
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for p in img.pixels() {
+        // transparencia sobre un lavanda muy claro
+        let k = 255 - p.a() as u32;
+        rgb.push((p.r() as u32 + 240 * k / 255).min(255) as u8);
+        rgb.push((p.g() as u32 + 236 * k / 255).min(255) as u8);
+        rgb.push((p.b() as u32 + 250 * k / 255).min(255) as u8);
+    }
+    let mut out = Vec::new();
+    let _ = jpeg_encoder::Encoder::new(&mut out, 82).encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb);
+    out
+}
+
+pub fn from_jpeg(b: &[u8]) -> Option<ColorImage> {
+    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    let o = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(b), o);
+    let px = d.decode().ok()?;
+    let (w, h) = d.dimensions()?;
+    Some(ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px))
+}
+
+fn load_cached(sh: &Shared, r: &Req) -> Option<Done> {
+    let (rec, f) = {
+        let mut g = sh.disk.lock().unwrap();
+        let d = g.as_mut()?;
+        (*d.map.get(&r.key)?, d.data.try_clone().ok()?)
+    };
+    let fail = Done { key: r.key, path: String::new(), img: None, w: rec.w, h: rec.h, dur: rec.dur };
+    if rec.len == 0 {
+        return Some(fail); // archivo que ya se supo ilegible
+    }
+    let mut b = vec![0; rec.len as usize];
+    f.seek_read(&mut b, rec.off).ok()?;
+    let img = from_jpeg(&b)?;
+    Some(Done { img: Some(img), path: r.path.clone(), ..fail })
+}
+
+fn store(sh: &Shared, d: &Done) {
+    let jpg = d.img.as_ref().map(encode).unwrap_or_default();
+    if let Some(k) = sh.disk.lock().unwrap().as_mut() {
+        k.put(d.key, &jpg, d.w, d.h, d.dur);
+    }
+}
+
+fn worker(sh: Arc<Shared>, tx: Sender<Done>, ctx: egui::Context, video: bool, made: Arc<AtomicU64>) {
+    let mut grab: Option<mpv::Grabber> = None;
+    loop {
+        let r = {
+            let mut g = sh.q.lock().unwrap();
+            loop {
+                let r = if video { g.video.pop_front() } else { g.any.pop_front() };
+                match r {
+                    Some(r) if !g.wanted.contains(&r.key) => {
+                        g.busy.remove(&r.key);
+                    }
+                    Some(r) => {
+                        g.busy.insert(r.key);
+                        break r;
+                    }
+                    None => g = sh.cv.wait(g).unwrap(),
+                }
+            }
+        };
+        let d = if video {
+            if grab.is_none() {
+                grab = mpv::Grabber::new(3).ok();
+            }
+            let Some(gr) = grab.as_mut() else {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            };
+            let f = gr.grab(&r.path, 0.12, true, SIDE).or_else(|| gr.grab(&r.path, 0.0, false, SIDE));
+            gr.close();
+            let d = match f {
+                Some(f) => Done { key: r.key, path: r.path, w: f.w, h: f.h, dur: f.dur, img: Some(f.img) },
+                None => Done { key: r.key, path: r.path, w: 0, h: 0, dur: 0.0, img: None },
+            };
+            store(&sh, &d);
+            made.fetch_add(1, Relaxed);
+            d
+        } else if let Some(d) = load_cached(&sh, &r) {
+            d
+        } else if r.video {
+            let mut g = sh.q.lock().unwrap();
+            g.video.push_back(r);
+            sh.cv.notify_all();
+            continue;
+        } else {
+            let p = decode::decode(std::path::Path::new(&r.path), SIDE);
+            let d = match p {
+                Some(p) => Done { key: r.key, path: r.path, w: p.w, h: p.h, dur: 0.0, img: Some(p.img) },
+                None => Done { key: r.key, path: r.path, w: 0, h: 0, dur: 0.0, img: None },
+            };
+            store(&sh, &d);
+            made.fetch_add(1, Relaxed);
+            d
+        };
+        if tx.send(d).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl Thumbs {
+    pub fn new(ctx: &egui::Context) -> Thumbs {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sh = Arc::new(Shared { q: Default::default(), cv: Condvar::new(), disk: Mutex::new(None) });
+        let made = Arc::new(AtomicU64::new(0));
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        {
+            let (sh, tx, ctx, made) = (sh.clone(), tx, ctx.clone(), made.clone());
+            std::thread::spawn(move || {
+                *sh.disk.lock().unwrap() = Disk::open();
+                for i in 0..(n.saturating_sub(4)).clamp(2, 12) + 3 {
+                    let (sh, tx, ctx, made) = (sh.clone(), tx.clone(), ctx.clone(), made.clone());
+                    std::thread::spawn(move || worker(sh, tx, ctx, i < 3, made));
+                }
+            });
+        }
+        Thumbs { sh, rx, slots: HashMap::new(), ready: VecDeque::new(), frame: 0, last: vec![], made }
+    }
+
+    /// Publica lo que hace falta ahora, en orden de prioridad; lo que ya no interesa se descarta.
+    pub fn want(&mut self, reqs: impl Iterator<Item = (u64, Box<dyn FnOnce() -> (String, bool)>)>) {
+        let mut keys = vec![];
+        let mut miss = vec![];
+        for (k, f) in reqs {
+            keys.push(k);
+            match self.slots.get_mut(&k) {
+                Some(s) => s.used = self.frame,
+                None => miss.push((k, f)),
+            }
+        }
+        if keys == self.last && miss.is_empty() {
+            return;
+        }
+        let mut g = self.sh.q.lock().unwrap();
+        g.wanted = keys.iter().copied().collect();
+        self.last = keys;
+        let old: HashMap<u64, Req> = g.any.drain(..).map(|r| (r.key, r)).collect();
+        let mut old = old;
+        for (k, f) in miss {
+            if g.busy.contains(&k) {
+                continue;
+            }
+            let r = old.remove(&k).unwrap_or_else(|| {
+                let (path, video) = f();
+                Req { key: k, path, video }
+            });
+            g.any.push_back(r);
+        }
+        drop(g);
+        self.sh.cv.notify_all();
+    }
+
+    /// Sube a la GPU lo que haya llegado, sin pasarse del presupuesto del cuadro.
+    pub fn poll(&mut self, ctx: &egui::Context, learned: &mut Vec<Learned>) {
+        self.frame += 1;
+        self.ready.extend(self.rx.try_iter());
+        let now = ctx.input(|i| i.time);
+        let t0 = std::time::Instant::now();
+        while let Some(d) = self.ready.pop_front() {
+            self.sh.q.lock().unwrap().busy.remove(&d.key);
+            if !d.path.is_empty() && d.w > 0 {
+                learned.push((d.path, d.w, d.h, d.dur));
+            }
+            let (tex, avg) = match d.img {
+                Some(img) => {
+                    let avg = average(&img);
+                    let o = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                    (Some(ctx.load_texture("mini", img, o)), avg)
+                }
+                None => (None, Color32::TRANSPARENT),
+            };
+            self.slots.insert(d.key, Slot { tex, avg, born: now, used: self.frame });
+            if t0.elapsed().as_micros() > 2500 {
+                break;
+            }
+        }
+        if !self.ready.is_empty() {
+            ctx.request_repaint();
+        }
+        if self.slots.len() > MAX_TEX + 60 {
+            let mut v: Vec<(u64, u64)> = self.slots.iter().map(|(k, s)| (s.used, *k)).collect();
+            v.sort_unstable();
+            for (u, k) in v.into_iter().take(self.slots.len() - MAX_TEX) {
+                if u + 2 < self.frame {
+                    self.slots.remove(&k);
+                }
+            }
+            self.last.clear();
+        }
+    }
+
+    pub fn get(&self, key: u64) -> Option<&Slot> {
+        self.slots.get(&key)
+    }
+    /// Lee de la caché en disco la imagen de una miniatura.
+    pub fn image(&self, key: u64) -> Option<ColorImage> {
+        load_cached(&self.sh, &Req { key, path: String::new(), video: false })?.img
+    }
+    pub fn pending(&self) -> usize {
+        let g = self.sh.q.lock().unwrap();
+        g.any.len() + g.video.len() + g.busy.len()
+    }
+    pub fn cache_size(&self) -> u64 {
+        self.sh.disk.lock().unwrap().as_ref().map_or(0, |d| d.end)
+    }
+}
+
+fn average(i: &ColorImage) -> Color32 {
+    let p = i.pixels();
+    let step = (p.len() / 256).max(1);
+    let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+    for c in p.iter().step_by(step) {
+        r += c.r() as u32;
+        g += c.g() as u32;
+        b += c.b() as u32;
+        n += 1;
+    }
+    let n = n.max(1);
+    Color32::from_rgb((r / n) as u8, (g / n) as u8, (b / n) as u8)
+}
+
+/// Versión diminuta y difuminada para usar de fondo ambiental.
+pub fn ambient(img: &ColorImage) -> ColorImage {
+    let [w, h] = img.resolution();
+    let n = 12usize;
+    let mut v = vec![[0f32; 3]; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            let (x0, x1) = (x * w / n, ((x + 1) * w / n).max(x * w / n + 1).min(w));
+            let (y0, y1) = (y * h / n, ((y + 1) * h / n).max(y * h / n + 1).min(h));
+            let mut c = 0f32;
+            for yy in (y0..y1).step_by(3) {
+                for xx in (x0..x1).step_by(3) {
+                    let p = img.pixels()[yy * w + xx];
+                    for (k, s) in [p.r(), p.g(), p.b()].into_iter().enumerate() {
+                        v[y * n + x][k] += s as f32;
+                    }
+                    c += 1.0;
+                }
+            }
+            v[y * n + x].iter_mut().for_each(|k| *k /= c.max(1.0));
+        }
+    }
+    // desenfoque separable sobre la rejilla y ampliación suave
+    for _ in 0..2 {
+        let s = v.clone();
+        for y in 0..n {
+            for x in 0..n {
+                let mut a = [0f32; 3];
+                let mut c = 0.0;
+                for (dx, dy) in [(0i32, 0i32), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (xx, yy) = (x as i32 + dx, y as i32 + dy);
+                    if (0..n as i32).contains(&xx) && (0..n as i32).contains(&yy) {
+                        (0..3).for_each(|k| a[k] += s[yy as usize * n + xx as usize][k]);
+                        c += 1.0;
+                    }
+                }
+                (0..3).for_each(|k| v[y * n + x][k] = a[k] / c);
+            }
+        }
+    }
+    let m = 96usize;
+    let mut px = Vec::with_capacity(m * m);
+    let sm = |t: f32| t * t * (3.0 - 2.0 * t);
+    for y in 0..m {
+        for x in 0..m {
+            let (fx, fy) = (x as f32 / (m - 1) as f32 * (n - 1) as f32, y as f32 / (m - 1) as f32 * (n - 1) as f32);
+            let (x0, y0) = ((fx as usize).min(n - 2), (fy as usize).min(n - 2));
+            let (tx, ty) = (sm(fx - x0 as f32), sm(fy - y0 as f32));
+            let q = |k: usize| {
+                let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                l(l(v[y0 * n + x0][k], v[y0 * n + x0 + 1][k], tx), l(v[(y0 + 1) * n + x0][k], v[(y0 + 1) * n + x0 + 1][k], tx), ty) as u8
+            };
+            px.push(Color32::from_rgb(q(0), q(1), q(2)));
+        }
+    }
+    ColorImage::new([m, m], px)
+}

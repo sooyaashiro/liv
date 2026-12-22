@@ -1,0 +1,490 @@
+//! Explora los discos en paralelo, vigila cambios y lee metadatos en segundo plano.
+use crate::model::*;
+use crate::probe;
+use std::collections::{HashMap, HashSet};
+use std::os::windows::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+
+pub enum Msg {
+    /// Biblioteca completa o parcial (primera pasada).
+    Library { lib: Library, done: bool, secs: f32 },
+    Probed(Vec<(u64, probe::Meta)>),
+    Changed { upserts: Vec<(String, Item)>, removed: Vec<String> },
+    Rescan,
+}
+
+#[derive(Clone, Default)]
+pub struct ScanCfg {
+    pub roots: Vec<String>,
+    pub hidden: Vec<String>,
+    pub system: bool,
+    pub min_kb: u32,
+}
+
+const SKIP: &[&str] = &[
+    "windows", "program files", "program files (x86)", "programdata", "appdata", "$recycle.bin",
+    "system volume information", "node_modules", "__pycache__", "site-packages", "recovery", "perflogs",
+    "steamlibrary", "steamapps", "riot games", "epic games", "msocache", "$windows.~bt", "$windows.~ws", "windows.old",
+    "windowsapps", "xboxgames", "application data",
+];
+/// Carpetas con punto que sí guardan fotos (estados de WhatsApp, escáneres, editores…).
+const DOT_OK: &[&str] = &[".statuses", ".images", ".image", ".media", ".hidden", ".private", ".photos", ".fotos", ".videos", ".video", ".shared", ".camera", ".pictures", ".dcim", ".recycle", ".trash"];
+/// Recursos gráficos de programas: miles de iconos que no son fotos de nadie.
+const RES: &[&str] = &["drawable", "mipmap"];
+
+pub fn drives() -> Vec<(String, u32)> {
+    let m = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|i| m >> i & 1 == 1)
+        .filter_map(|i| {
+            let r = format!("{}:\\", (b'A' + i as u8) as char);
+            let t = unsafe { GetDriveTypeW(&windows::core::HSTRING::from(&r)) };
+            (t == 2 || t == 3).then_some((r, t))
+        })
+        .collect()
+}
+
+pub fn skip_dir(name: &str) -> bool {
+    let head = |p: &str| name.get(..p.len()).map_or(false, |h| h.eq_ignore_ascii_case(p));
+    (name.starts_with('.') && !DOT_OK.iter().any(|s| s.eq_ignore_ascii_case(name))) || RES.iter().any(|r| head(r)) || SKIP.iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
+fn hidden(cfg: &ScanCfg, path: &str) -> bool {
+    cfg.hidden.iter().any(|h| {
+        let h = h.trim_end_matches('\\');
+        path.len() >= h.len()
+            && path.is_char_boundary(h.len())
+            && path[..h.len()].eq_ignore_ascii_case(h)
+            && (path.len() == h.len() || path.as_bytes()[h.len()] == b'\\')
+    })
+}
+
+pub fn accepts(cfg: &ScanCfg, path: &str) -> bool {
+    let (dir, _) = split_path(path);
+    if hidden(cfg, dir) || (!cfg.roots.is_empty() && !cfg.roots.iter().any(|r| under(dir, r))) {
+        return false;
+    }
+    // si la raíz se eligió a mano, sólo cuenta lo que hay por debajo de ella
+    let from = cfg.roots.iter().filter(|r| under(dir, r)).map(|r| r.trim_end_matches('\\').len()).max().unwrap_or(0);
+    cfg.system || !dir[from..].split('\\').skip(1).any(skip_dir)
+}
+
+pub fn under(dir: &str, root: &str) -> bool {
+    let r = root.trim_end_matches('\\');
+    dir.len() >= r.len()
+        && dir.is_char_boundary(r.len())
+        && dir[..r.len()].eq_ignore_ascii_case(r)
+        && (dir.len() == r.len() || dir.as_bytes()[r.len()] == b'\\')
+}
+
+/// Diferencia UTC→local en segundos.
+pub fn tz() -> i64 {
+    static T: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *T.get_or_init(|| unsafe {
+        let mut z = Default::default();
+        let r = windows::Win32::System::Time::GetTimeZoneInformation(&mut z);
+        -60 * (z.Bias + if r == 2 { z.DaylightBias } else { z.StandardBias }) as i64
+    })
+}
+
+fn ft(t: u64) -> i64 {
+    (t / 10_000_000) as i64 - 11_644_473_600 + tz()
+}
+
+pub fn make_item(name: &str, kind: Kind, md: &std::fs::Metadata) -> Item {
+    let mtime = ft(md.last_write_time());
+    let born = ft(md.creation_time());
+    let base = if born > 0 { mtime.min(born) } else { mtime };
+    Item {
+        dir: 0,
+        name: name.into(),
+        kind,
+        size: md.file_size(),
+        mtime,
+        date: fecha_en_nombre(name).filter(|d| *d < mtime + 86400 * 2).unwrap_or(base),
+        w: 0,
+        h: 0,
+        dur: 0.0,
+        probed: false,
+        cloud: md.file_attributes() & 0x0040_0000 != 0,
+    }
+}
+
+struct Walk {
+    q: Mutex<(Vec<String>, usize)>,
+    cv: Condvar,
+    out: Mutex<Vec<(String, Vec<Item>)>>,
+    /// sin extensión clara: (carpeta, nombre, huella); se miran por dentro al final
+    doubt: Mutex<Vec<(String, String, u64)>>,
+}
+
+fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, known: &HashMap<u64, Item>, no: &HashSet<u64>) {
+    loop {
+        let dir = {
+            let mut g = w.q.lock().unwrap();
+            loop {
+                if stop.load(Relaxed) {
+                    return;
+                }
+                if let Some(d) = g.0.pop() {
+                    g.1 += 1;
+                    break d;
+                }
+                if g.1 == 0 {
+                    w.cv.notify_all();
+                    return;
+                }
+                g = w.cv.wait(g).unwrap();
+            }
+        };
+        let mut subs = vec![];
+        let mut items = vec![];
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let Ok(t) = e.file_type() else { continue };
+                let name = e.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if t.is_dir() {
+                    if !cfg.system {
+                        if skip_dir(name) {
+                            continue;
+                        }
+                        if e.metadata().map_or(false, |m| m.file_attributes() & 6 != 0) {
+                            continue; // oculta o de sistema
+                        }
+                    }
+                    let p = join(&dir, name);
+                    if !hidden(cfg, &p) {
+                        subs.push(p);
+                    }
+                } else if t.is_file() {
+                    let k = kind_of(name);
+                    if k.is_none() && !doubtful(name) {
+                        continue;
+                    }
+                    let Ok(md) = e.metadata() else { continue };
+                    let k = match k {
+                        Some(k) => k,
+                        None => {
+                            if md.file_size() < 8192 || md.file_attributes() & 0x0040_0000 != 0 {
+                                continue;
+                            }
+                            let ph = path_hash(&dir, name);
+                            let key = media_key(ph, md.file_size(), ft(md.last_write_time()));
+                            if let Some(o) = known.get(&key) {
+                                remember_kind(ph, o.kind);
+                                o.kind
+                            } else {
+                                if !no.contains(&key) {
+                                    w.doubt.lock().unwrap().push((dir.clone(), name.to_string(), key));
+                                }
+                                continue;
+                            }
+                        }
+                    };
+                    if md.file_size() == 0 || (k == Kind::Photo && md.file_size() < min_bytes(name, cfg.min_kb)) {
+                        continue;
+                    }
+                    items.push(make_item(name, k, &md));
+                }
+            }
+        }
+        if !items.is_empty() {
+            found.fetch_add(items.len(), Relaxed);
+            w.out.lock().unwrap().push((dir, items));
+        }
+        let mut g = w.q.lock().unwrap();
+        g.0.extend(subs);
+        g.1 -= 1;
+        drop(g);
+        w.cv.notify_all();
+    }
+}
+
+fn build(parts: &[(String, Vec<Item>)], old: &HashMap<u64, Item>) -> Library {
+    let mut l = Library::default();
+    for (d, its) in parts {
+        let di = l.dirs.len() as u32;
+        l.dirs.push(d.as_str().into());
+        for it in its {
+            let mut it = it.clone();
+            it.dir = di;
+            if let Some(o) = old.get(&media_key(path_hash(d, &it.name), it.size, it.mtime)) {
+                (it.w, it.h, it.dur, it.date, it.probed) = (o.w, o.h, o.dur, o.date, o.probed);
+            }
+            l.items.push(it);
+        }
+    }
+    l.reindex();
+    l
+}
+
+pub struct Scanner {
+    pub running: Arc<AtomicBool>,
+    pub found: Arc<AtomicUsize>,
+    epoch: Arc<AtomicU64>,
+    tx: Sender<Msg>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Scanner {
+    pub fn new(tx: Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Scanner { running: Default::default(), found: Default::default(), epoch: Default::default(), tx, wake }
+    }
+
+    /// Explora todo. `old` aporta los metadatos ya conocidos; con biblioteca vacía va mostrando avances.
+    pub fn start(&self, cfg: ScanCfg, old: &Library) {
+        let ep = self.epoch.fetch_add(1, SeqCst) + 1;
+        let old = Library { items: old.items.clone(), dirs: old.dirs.clone(), ..Default::default() };
+        let first = old.items.is_empty();
+        let (tx, wake, epoch) = (self.tx.clone(), self.wake.clone(), self.epoch.clone());
+        let (running, found) = (self.running.clone(), self.found.clone());
+        running.store(true, SeqCst);
+        found.store(0, SeqCst);
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let known: HashMap<u64, Item> = (0..old.items.len() as u32).map(|i| (old.key(i), old.items[i as usize].clone())).collect();
+            drop(old);
+            let no_file = data_dir().join("descartados.bin");
+            let mut no: HashSet<u64> = std::fs::read(&no_file).map(|b| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()).unwrap_or_default();
+            let stop = AtomicBool::new(false);
+            // un grupo de hilos por disco: un disco lento no frena a los demás
+            let mut groups: HashMap<char, Vec<String>> = HashMap::new();
+            let roots = if cfg.roots.is_empty() { drives().into_iter().map(|d| d.0).collect() } else { cfg.roots.clone() };
+            for r in roots {
+                groups.entry(r.chars().next().unwrap_or('C').to_ascii_uppercase()).or_default().push(r);
+            }
+            let walks: Vec<Walk> = groups
+                .into_values()
+                .map(|r| Walk { q: Mutex::new((r, 0)), cv: Condvar::new(), out: Default::default(), doubt: Default::default() })
+                .collect();
+            let left = AtomicUsize::new(walks.len() * 5);
+            let mut parts: Vec<(String, Vec<Item>)> = vec![];
+            std::thread::scope(|s| {
+                for w in &walks {
+                    for _ in 0..5 {
+                        s.spawn(|| {
+                            walk_worker(w, &cfg, &stop, &found, &known, &no);
+                            left.fetch_sub(1, SeqCst);
+                        });
+                    }
+                }
+                let mut last = Instant::now();
+                let mut wait = Duration::from_millis(250);
+                while left.load(SeqCst) > 0 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    if epoch.load(SeqCst) != ep {
+                        stop.store(true, SeqCst);
+                        walks.iter().for_each(|w| w.cv.notify_all());
+                    } else if first && last.elapsed() > wait {
+                        walks.iter().for_each(|w| parts.append(&mut w.out.lock().unwrap()));
+                        if !parts.is_empty() {
+                            let _ = tx.send(Msg::Library { lib: build(&parts, &known), done: false, secs: 0.0 });
+                            wake();
+                        }
+                        last = Instant::now();
+                        wait = (wait * 2).min(Duration::from_secs(3));
+                    }
+                }
+            });
+            if epoch.load(SeqCst) != ep {
+                return;
+            }
+            walks.iter().for_each(|w| parts.append(&mut w.out.lock().unwrap()));
+            parts.sort_by(|a, b| a.0.cmp(&b.0));
+            let lib = build(&parts, &known);
+            running.store(false, SeqCst);
+            let jobs: Vec<(u64, String, String)> = lib
+                .items
+                .iter()
+                .filter(|i| !i.probed && !i.cloud && i.kind == Kind::Photo)
+                .map(|i| {
+                    let d = &lib.dirs[i.dir as usize];
+                    (path_hash(d, &i.name), join(d, &i.name), i.name.to_string())
+                })
+                .collect();
+            let _ = tx.send(Msg::Library { lib, done: true, secs: t0.elapsed().as_secs_f32() });
+            wake();
+            // los dudosos, cada disco por su lado
+            let bad = Mutex::new(vec![]);
+            std::thread::scope(|s| {
+                for w in &walks {
+                    let (bad, tx, wake, epoch) = (&bad, tx.clone(), &wake, &epoch);
+                    s.spawn(move || {
+                        let (mut up, mut no) = (vec![], vec![]);
+                        for (d, n, key) in w.doubt.lock().unwrap().drain(..) {
+                            if epoch.load(Relaxed) != ep {
+                                return;
+                            }
+                            let p = join(&d, &n);
+                            match (sniff(&p), std::fs::metadata(&p)) {
+                                (Some(k), Ok(md)) => {
+                                    remember_kind(path_hash(&d, &n), k);
+                                    let mut it = make_item(&n, k, &md);
+                                    if k == Kind::Photo {
+                                        probe::probe(Path::new(&p), &n).apply(&mut it);
+                                    }
+                                    up.push((d, it));
+                                }
+                                (None, Ok(_)) => no.push(key),
+                                _ => {}
+                            }
+                        }
+                        if !up.is_empty() {
+                            anota(&format!("reconocidos por contenido: {}", up.len()));
+                            let _ = tx.send(Msg::Changed { upserts: up, removed: vec![] });
+                            wake();
+                        }
+                        bad.lock().unwrap().append(&mut no);
+                    });
+                }
+            });
+            let bad = bad.into_inner().unwrap();
+            if !bad.is_empty() {
+                no.extend(bad);
+                let _ = std::fs::write(&no_file, no.iter().flat_map(|k| k.to_le_bytes()).collect::<Vec<u8>>());
+            }
+            probe_all(jobs, &tx, &*wake, &epoch, ep);
+        });
+    }
+}
+
+/// Lee dimensiones y fecha EXIF con prioridad de fondo, un puñado de hilos por disco.
+fn probe_all(jobs: Vec<(u64, String, String)>, tx: &Sender<Msg>, wake: &(dyn Fn() + Send + Sync), epoch: &AtomicU64, ep: u64) {
+    let mut by: HashMap<u8, Vec<_>> = HashMap::new();
+    for j in jobs {
+        by.entry(j.1.as_bytes()[0].to_ascii_uppercase()).or_default().push(j);
+    }
+    std::thread::scope(|s| {
+        for v in by.values() {
+            let next = Arc::new(AtomicUsize::new(0));
+            for _ in 0..3 {
+                let next = next.clone();
+                let tx = tx.clone();
+                s.spawn(move || {
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                    }
+                    let mut out = vec![];
+                    let mut last = Instant::now();
+                    while epoch.load(Relaxed) == ep {
+                        let Some(j) = v.get(next.fetch_add(1, Relaxed)) else { break };
+                        out.push((j.0, probe::probe(Path::new(&j.1), &j.2)));
+                        if last.elapsed() > Duration::from_secs(2) {
+                            let _ = tx.send(Msg::Probed(std::mem::take(&mut out)));
+                            wake();
+                            last = Instant::now();
+                        }
+                    }
+                    let _ = tx.send(Msg::Probed(out));
+                    wake();
+                });
+            }
+        }
+    });
+}
+
+/// Vigila los discos y agrupa los cambios.
+pub fn watch(cfg: Arc<Mutex<ScanCfg>>, tx: Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>) {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    std::thread::spawn(move || {
+        let (etx, erx) = std::sync::mpsc::channel::<(String, bool)>();
+        let c2 = cfg.clone();
+        let mut w = match notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
+            let Ok(e) = r else { return };
+            if matches!(e.kind, EventKind::Access(_)) {
+                return;
+            }
+            for p in e.paths {
+                let Some(s) = p.to_str() else { continue };
+                let (_, name) = split_path(s);
+                let media = kind_of(name).is_some();
+                let dirlike = !media && !name.contains('.') && matches!(e.kind, EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)));
+                if (media || dirlike) && accepts(&c2.lock().unwrap(), s) {
+                    let _ = etx.send((s.to_owned(), dirlike));
+                }
+            }
+        }) {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        let roots = { cfg.lock().unwrap().roots.clone() };
+        let roots = if roots.is_empty() { drives().into_iter().filter(|d| d.1 == 3).map(|d| d.0).collect() } else { roots };
+        for r in roots {
+            let _ = w.watch(Path::new(&r), RecursiveMode::Recursive);
+        }
+        while let Ok((p, d)) = erx.recv() {
+            let mut set = HashSet::new();
+            let mut rescan = false;
+            let t0 = Instant::now();
+            let mut push = |p: String, d: bool| {
+                if d {
+                    // carpeta movida o borrada (o un archivo sin extensión, que se ignora)
+                    rescan |= !Path::new(&p).is_file();
+                } else {
+                    set.insert(p);
+                }
+            };
+            push(p, d);
+            while t0.elapsed() < Duration::from_secs(8) {
+                match erx.recv_timeout(Duration::from_millis(600)) {
+                    Ok((p, d)) => push(p, d),
+                    Err(_) => break,
+                }
+            }
+            let (min, mut up, mut rm) = (cfg.lock().unwrap().min_kb, vec![], vec![]);
+            for p in set {
+                let (dir, name) = split_path(&p);
+                match (std::fs::metadata(&p), kind_of(name)) {
+                    (Ok(md), Some(k)) if md.is_file() => {
+                        if md.file_size() > 0 && (k == Kind::Video || md.file_size() >= min_bytes(name, min)) {
+                            let mut it = make_item(name, k, &md);
+                            if k == Kind::Photo && !it.cloud {
+                                probe::probe(Path::new(&p), name).apply(&mut it);
+                            }
+                            up.push((dir.to_owned(), it));
+                        }
+                    }
+                    _ => rm.push(p),
+                }
+            }
+            if !up.is_empty() || !rm.is_empty() {
+                let _ = tx.send(Msg::Changed { upserts: up, removed: rm });
+            }
+            if rescan {
+                let _ = tx.send(Msg::Rescan);
+            }
+            wake();
+        }
+    });
+}
+
+/// Peso mínimo para no llenar la galería de iconos; los formatos modernos comprimen mucho más.
+fn min_bytes(name: &str, kb: u32) -> u64 {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let modern = matches!(ext.as_str(), "avif" | "jxl" | "heic" | "heif" | "hif" | "webp");
+    kb as u64 * if modern { 256 } else { 1024 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filtros() {
+        let mut c = ScanCfg::default();
+        assert!(accepts(&c, "C:\\Users\\a\\Pictures\\x.jpg"));
+        assert!(!accepts(&c, "C:\\Users\\a\\AppData\\Local\\x.jpg"));
+        assert!(!accepts(&c, "C:\\Windows\\x.jpg"));
+        c.hidden.push("C:\\Users\\a\\Pic".into());
+        assert!(accepts(&c, "C:\\Users\\a\\Pictures\\x.jpg"));
+        assert!(!accepts(&c, "c:\\users\\A\\pic\\x.jpg"));
+        assert!(under("C:\\a\\b", "C:\\"));
+        assert!(!under("C:\\ab", "C:\\a"));
+    }
+}
