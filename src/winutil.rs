@@ -186,8 +186,18 @@ fn has(key: &str, name: &str) -> bool {
 
 /// Se presenta a Windows como visor de fotos y videos. Los formatos en los que la persona nunca eligió
 /// programa quedan ya asignados; en los demás Windows exige que lo confirme ella.
+/// Sólo la instalación administrada utiliza el iniciador estable.
+pub fn launcher() -> Option<std::path::PathBuf> {
+    let base=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("Liv");
+    let target=base.join("versions").join(env!("CARGO_PKG_VERSION")).join("liv.exe");
+    let start=base.join("Liv.exe");
+    (base.is_absolute() && start.is_file() && std::env::current_exe().ok()?==target).then_some(start)
+}
+fn registered_exe()->Option<String>{
+    launcher().or_else(||std::env::current_exe().ok()).and_then(|p|p.to_str().map(str::to_owned))
+}
 pub fn register() {
-    let Some(exe) = std::env::current_exe().ok().and_then(|p| p.to_str().map(String::from)) else { return };
+    let Some(exe) = registered_exe() else { return };
     forget_old_name();
     let cap = "Software\\Liv\\Capabilities";
     put(cap, Some("ApplicationName"), "Liv");
@@ -233,7 +243,7 @@ fn forget_old_name() {
 
 /// (formatos que ya abre esta app, formatos en total)
 pub fn associated() -> (usize, usize) {
-    let exe = std::env::current_exe().ok().and_then(|p| p.to_str().map(|s| s.to_lowercase())).unwrap_or_default();
+    let exe = registered_exe().map(|s|s.to_lowercase()).unwrap_or_default();
     let n = FOTOS.iter().chain(VIDEOS).filter(|e| {
         let mut b = [0u16; 520];
         let mut n = b.len() as u32;

@@ -47,9 +47,15 @@ static int64_t f_seek(void *o, int64_t at, int how) {
     how &= 3;
     return SetFilePointerEx(f, d, &r, how == SEEK_SET ? FILE_BEGIN : how == SEEK_CUR ? FILE_CURRENT : FILE_END) ? r.QuadPart : AVERROR(EIO);
 }
+// Liv abre un único medio con su propio descriptor. No cargar recursos secundarios.
+static int solo_medio(AVFormatContext *ctx, AVIOContext **pb, const char *url, int flags, AVDictionary **opts) {
+    return AVERROR(EACCES);
+}
 static int f_open(Ff *h, const char *path, int size, AVDictionary **op) {
     int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0), k = 0, unc = !strncmp(path, "\\\\", 2), raw = !strncmp(path, "\\\\?", 3);
+    if (!n) return AVERROR(EINVAL);
     wchar_t *w = av_malloc((n + 16) * sizeof *w);
+    if (!w) return AVERROR(ENOMEM);
     // las rutas de más de 260 letras necesitan el prefijo
     if (n > 250 && !raw) {
         wcscpy(w, unc ? L"\\\\?\\UNC" : L"\\\\?\\");
@@ -67,7 +73,12 @@ static int f_open(Ff *h, const char *path, int size, AVDictionary **op) {
         h->fmt = NULL;
         return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? AVERROR(ENOENT) : e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION ? AVERROR(EACCES) : AVERROR(EIO);
     }
-    h->pb = avio_alloc_context(av_malloc(size), size, 0, h, f_read, NULL, f_seek);
+    unsigned char *buf = av_malloc(size);
+    if (!buf) return AVERROR(ENOMEM);
+    h->pb = avio_alloc_context(buf, size, 0, h, f_read, NULL, f_seek);
+    if (!h->pb) { av_free(buf); return AVERROR(ENOMEM); }
+    h->fmt->io_open = solo_medio;
+    h->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
     h->fmt->pb = h->pb;
     return avformat_open_input(&h->fmt, path, NULL, op);
 }
@@ -159,7 +170,8 @@ int ff_vopen(Ff *h, int soft) {
     for (int i = 0; (g = avcodec_get_hw_config(k, i)); i++) hw |= g->pix_fmt == AV_PIX_FMT_D3D11;
     h->soft = soft || !hw;
     h->v = avcodec_alloc_context3(k);
-    avcodec_parameters_to_context(h->v, s->codecpar);
+    if (!h->v) return AVERROR(ENOMEM);
+    if (avcodec_parameters_to_context(h->v, s->codecpar) < 0) return AVERROR_INVALIDDATA;
     h->v->opaque = h;
     h->v->get_format = pick;
     h->v->pkt_timebase = s->time_base;
@@ -185,9 +197,11 @@ void ff_close(Ff *h) {
 // want: pista de sonido, -1 la mejor, -2 ninguna, -3 sólo interesan los subtítulos
 Ff *ff_open(const char *path, AVBufferRef *dev, int queue, int rate, int ch, int want, int soft, FfInfo *o, char *err) {
     Ff *h = av_mallocz(sizeof *h);
-    int e;
+    int e = AVERROR(ENOMEM);
+    if (!h) goto bad;
     memset(o, 0, sizeof *o);
     h->fmt = avformat_alloc_context();
+    if (!h->fmt) goto bad;
     h->fmt->interrupt_callback = (AVIOInterruptCB){on_abort, h};
     h->queue = queue;
     if ((e = f_open(h, path, 1 << 17, NULL)) < 0) goto bad;
@@ -231,6 +245,7 @@ Ff *ff_open(const char *path, AVBufferRef *dev, int queue, int rate, int ch, int
         }
     h->rate = rate; h->ch = ch;
     h->vf = av_frame_alloc(); h->af = av_frame_alloc();
+    if (!h->vf || !h->af) { e = AVERROR(ENOMEM); goto bad; }
     // sin analizar el contenido, inicio y duración sólo constan en cada pista
     double end = h->fmt->duration > 0 ? h->fmt->duration / (double)AV_TIME_BASE : 0;
     h->t0 = h->fmt->start_time == AV_NOPTS_VALUE ? 1e9 : h->fmt->start_time / (double)AV_TIME_BASE;
@@ -473,9 +488,11 @@ typedef struct {
 // abre sólo la imagen, con lo justo para sacar un cuadro
 Ff *ff_gopen(const char *path, int threads, int64_t budget) {
     Ff *h = av_mallocz(sizeof *h);
+    if (!h) return NULL;
     AVDictionary *op = NULL;
     av_log_set_level(AV_LOG_QUIET);
     h->fmt = avformat_alloc_context();
+    if (!h->fmt) goto bad;
     h->fmt->interrupt_callback = (AVIOInterruptCB){on_abort, h};
     h->until = av_gettime_relative() + budget;
     h->ai = -1;
@@ -493,7 +510,7 @@ Ff *ff_gopen(const char *path, int threads, int64_t budget) {
     if (h->vi < 0 || !k) goto bad;
     for (unsigned i = 0; i < h->fmt->nb_streams; i++) if ((int)i != h->vi) h->fmt->streams[i]->discard = AVDISCARD_ALL;
     h->v = avcodec_alloc_context3(k);
-    avcodec_parameters_to_context(h->v, h->fmt->streams[h->vi]->codecpar);
+    if (!h->v || avcodec_parameters_to_context(h->v, h->fmt->streams[h->vi]->codecpar) < 0) goto bad;
     h->v->pkt_timebase = h->fmt->streams[h->vi]->time_base;
     h->v->thread_count = threads;
     h->v->thread_type = FF_THREAD_SLICE; // por cuadros habría que decodificar varios para ver uno
@@ -501,6 +518,7 @@ Ff *ff_gopen(const char *path, int threads, int64_t budget) {
     h->v->skip_loop_filter = AVDISCARD_NONKEY;
     if (avcodec_open2(h->v, k, NULL) < 0) goto bad;
     h->vf = av_frame_alloc();
+    if (!h->vf) goto bad;
     h->t0 = h->fmt->start_time == AV_NOPTS_VALUE ? 0 : h->fmt->start_time / (double)AV_TIME_BASE;
     return h;
 bad:

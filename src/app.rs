@@ -2547,6 +2547,16 @@ impl App {
             label(ui.painter(), pos2(r.left() + 200.0, r.center().y), b, reg(12.5), th.sub, r.width() - 200.0);
         }
         ui.add_space(8.0);
+        if let Some(launcher)=winutil::launcher() {
+            ui.separator();
+            ui.label(RichText::new("Actualizaciones").font(semi(14.)).color(th.text));
+            if ui.button("Buscar versiones y configurar actualizaciones…").clicked() {
+                if std::process::Command::new(launcher).arg("--updates").spawn().is_err() {
+                    self.toast(ui.ctx(),"No se pudo abrir el actualizador de Liv",ic::WARN);
+                }
+            }
+            ui.add_space(8.);
+        }
         ui.label(RichText::new(format!("Liv {} · motor propio con FFmpeg · miniaturas guardadas: {}", env!("CARGO_PKG_VERSION"), tamano(self.thumbs.cache_size()))).font(reg(11.5)).color(th.sub));
         ui.add_space(10.0);
     }
@@ -2819,6 +2829,9 @@ impl App {
                 _ => eprintln!("paso desconocido: {c}"),
             }
         }
+        // Las entradas sintéticas se procesan en raw_input_hook del siguiente cuadro.
+        // Hay que aplicarlas antes de observar el estado del paso siguiente.
+        if !self.inject.is_empty() || !self.inject2.is_empty() {ctx.request_repaint();}
         // sin pedir cuadros de más: falsearía las medidas
         let next = d.steps.first().map_or(0.02, |s| s.0 - d.start.elapsed().as_secs_f64());
         ctx.request_repaint_after_secs(next.max(0.001) as f32);
@@ -2850,6 +2863,7 @@ impl eframe::App for App {
             raw.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::MouseWheel { .. } | Event::MouseMoved(_)));
             if self.inject.is_empty() && !self.inject2.is_empty() {
                 raw.events.push(self.inject2.remove(0));
+                if !self.inject2.is_empty(){ctx.request_repaint();}
             }
             raw.events.append(&mut self.inject);
             if !raw.events.is_empty() || ctx.input(|i| i.modifiers) != self.demo_mods {
@@ -3121,11 +3135,18 @@ impl App{
                 let exe=std::env::current_exe()?;
                 let script=exe.with_file_name("LivTools.py");
                 let py=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs/Python/Python312/python.exe");
-                let mut proc=Command::new(if py.is_file(){py}else{"python.exe".into()}).args(["-X","utf8"]).arg(script)
+                let helper=exe.with_file_name("Herramientas").join("LivTools.exe");
+                let mut command=if helper.is_file(){Command::new(helper)}else{
+                    let system=std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join("Python312/python.exe");
+                    let interpreter=[py,system].into_iter().find(|p|p.is_absolute()&&p.is_file()).ok_or_else(||std::io::Error::other("Instala Python 3.12 o usa Liv completo"))?;
+                    let mut python=Command::new(interpreter);
+                    python.args(["-I","-X","utf8"]).arg(script);python
+                };
+                let mut proc=command.current_dir(exe.parent().unwrap()).env("LIV_BIN",exe.parent().unwrap())
                     .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
                 serde_json::to_writer(proc.stdin.take().unwrap(),&serde_json::json!({"paths":paths,"viewing":viewing,"private":private,"video":video,"times":times,"data":data_dir()}))?;
                 let result=proc.wait_with_output()?;
-                if !result.status.success(){return Err(std::io::Error::other("Revisa Python, Pillow y LivTools.py"))}
+                if !result.status.success(){return Err(std::io::Error::other("No se pudieron iniciar las herramientas de Liv"))}
                 Ok(serde_json::from_slice(&result.stdout)?)
             };
             let _=tx.send(run().map_err(|e|e.to_string()));c.request_repaint();

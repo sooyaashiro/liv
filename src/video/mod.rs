@@ -44,7 +44,7 @@ pub fn ready() -> std::result::Result<(), String> {
         let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
         for n in ["avutil-60", "swresample-6", "swscale-9", "avcodec-62", "avformat-62"] {
             let f = dir.join(format!("{n}.dll"));
-            unsafe { LoadLibraryExW(&HSTRING::from(f.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }.map_err(|e| format!("Falta {n}.dll junto a liv.exe, o no se puede abrir ({})", e.message()))?;
+            unsafe { LoadLibraryExW(&HSTRING::from(f.as_os_str()), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(|e| format!("Falta {n}.dll junto a liv.exe, o no se puede abrir ({})", e.message()))?;
         }
         Ok(())
     })

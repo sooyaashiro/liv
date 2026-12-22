@@ -129,6 +129,11 @@ impl Settings {
             s.ver = 3;
         }
 
+        s.layout=s.layout.min(3);
+        s.sort=s.sort.min(4);
+        s.group=s.group.min(6);
+        s.tile=s.tile.clamp(90.,420.);
+        if s.hotkeys.iter().enumerate().any(|(i,n)|!(2..=12).contains(n)||s.hotkeys[..i].contains(n)){s.hotkeys=[11,6,8];}
         s.quota=s.quota.clamp(64,32768);
         *LAST.lock().unwrap()=serde_json::to_value(&s).ok();
         s

@@ -1,0 +1,9 @@
+Liv 0.3.3 para Windows x64
+
+Abre Liv desde el acceso directo del instalador. Si ya tenías otro acceso, usa Liv (actualizable).
+En Ajustes puedes controlar la comprobación diaria. F6 abre Herramientas y F8 los marcadores del vídeo.
+Tus datos están en %LOCALAPPDATA%\Liv. La carpeta de instalación es distinta.
+
+El código de Liv es MIT. Consulta Avisos y LICENCIAS.md.
+Liv usa FFmpeg GPLv3 descargado directamente de FFmpeg-Builds.
+This software is based in part on the work of the Independent JPEG Group.

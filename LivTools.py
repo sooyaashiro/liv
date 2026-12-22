@@ -1,5 +1,5 @@
 """Herramientas locales de Liv. Los medios se leen desde la selección de la galería."""
-import os,sys,io,json,hashlib,shutil,subprocess,threading,queue
+import os,sys,io,json,hashlib,subprocess,threading,queue,math,tempfile
 from pathlib import Path
 from collections import defaultdict
 import tkinter as tk
@@ -22,7 +22,7 @@ def digest(p):
 def visual(p):
     with Image.open(p) as img:
         img.draft('RGB',(96,96))
-        pix=list(ImageOps.exif_transpose(img).convert('L').resize((9,8)).getdata())
+        pix=list(ImageOps.exif_transpose(img).convert('L').resize((9,8)).tobytes())
     return sum((pix[i]>pix[i+1])<<i for i in range(72) if i%9<8)
 
 def groups(paths,similar=False):
@@ -65,13 +65,14 @@ def stamp(p):
 
 def rename(ops,journal,undo=False):
     if not ops:return []
+    if len({q for _,q in ops})!=len(ops):raise ValueError('Hay dos destinos iguales.')
     if not undo and journal.exists():raise ValueError('Deshaz o archiva el lote anterior antes de continuar.')
     for p,q in ops:
         if not p.is_file() or p.is_symlink() or p.parent!=q.parent or os.path.lexists(q):
             raise ValueError(f'Archivo no disponible o destino ocupado\n{p}\n{q}')
     if undo:
         history=json.loads(journal.read_text(encoding='utf8'))
-        if any(stamp(p)!=s for p,(_,_,s) in zip([x[0] for x in ops],history)):raise ValueError('El contenido ha cambiado.')
+        if len(ops)!=len(history) or any((p,q)!=(Path(dst),Path(src)) or stamp(p)!=s for (p,q),(src,dst,s) in zip(ops,history)):raise ValueError('El contenido ha cambiado.')
     else:
         atomic(journal,[[str(p),str(q),stamp(p)] for p,q in ops])
     done=[]
@@ -106,15 +107,27 @@ def encode(path,fmt,width,quality,strip):
     return b.getvalue(),im.size
 
 def trim(path,start,end,dest):
-    if not (0<=start<end):raise ValueError('El punto B debe estar después del punto A.')
-    if dest.exists():raise FileExistsError(dest)
-    ff=shutil.which('ffmpeg')
-    if not ff:raise RuntimeError('No se encontró FFmpeg.')
-    cmd=[ff,'-nostdin','-loglevel','error','-n','-ss',str(start),'-i',str(path),'-t',str(end-start),
-         '-map','0:v:0','-map','0:a:0?','-vf','pad=ceil(iw/2)*2:ceil(ih/2)*2','-c:v','libx264',
-         '-pix_fmt','yuv420p','-crf','18','-c:a','aac','-movflags','+faststart',str(dest)]
-    r=subprocess.run(cmd,capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)
-    if r.returncode:raise RuntimeError(r.stderr.decode('utf8','replace')[-480:])
+    if not (math.isfinite(start) and math.isfinite(end) and 0<=start<end):
+        raise ValueError('Revisa los segundos de inicio y fin.')
+    if dest.suffix.lower()!='.mp4':raise ValueError('El destino debe ser MP4.')
+    if os.path.lexists(dest):raise FileExistsError(dest)
+    root=Path(sys.executable).resolve().parent.parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
+    ff=root/'ffmpeg.exe'
+    if not ff.is_file():raise RuntimeError('Falta el motor de exportación. Instala el paquete completo de Liv.')
+    # El archivo de salida sólo se publica si el proceso terminó correctamente.
+    with tempfile.TemporaryDirectory(dir=dest.parent,prefix='.liv-') as temp:
+        part=Path(temp)/'tramo.mp4'
+        cmd=[str(ff),'-nostdin','-loglevel','error','-n','-ss',str(start),'-protocol_whitelist','file',
+             '-i',str(path.resolve()),'-t',str(end-start),'-map','0:v:0','-map','0:a:0?',
+             '-vf','pad=ceil(iw/2)*2:ceil(ih/2)*2','-c:v','libx264','-pix_fmt','yuv420p',
+             '-crf','18','-c:a','aac','-map_metadata','-1','-movflags','+faststart',str(part)]
+        env=os.environ.copy()
+        for key in ('FFREPORT','AV_LOG_FORCE_COLOR','FFMPEG_DATADIR'):env.pop(key,None)
+        env['PATH']=str(root)+os.pathsep+str(Path(os.environ['SystemRoot'])/'System32')
+        r=subprocess.run(cmd,capture_output=True,cwd=root,env=env,creationflags=subprocess.CREATE_NO_WINDOW)
+        if r.returncode or not part.is_file() or not part.stat().st_size:
+            raise RuntimeError(r.stderr.decode('utf8','replace')[-480:] or 'No se generó el tramo')
+        os.rename(part,dest)
 
 def run(req):
     paths=list(dict.fromkeys(map(Path,req['paths'])))
@@ -333,5 +346,6 @@ def run(req):
     return result
 
 if __name__=='__main__':
+    sys.stdin.reconfigure(encoding='utf8')
+    sys.stdout.reconfigure(encoding='utf8')
     print(json.dumps(run(json.load(sys.stdin)),ensure_ascii=False))
-

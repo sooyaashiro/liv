@@ -1,4 +1,4 @@
-# Liv 0.3.2 · Guía de la actualización
+# Liv 0.3.3 · Guía de la actualización
 
 ## Motor de video propio
 
@@ -43,6 +43,16 @@ Selecciona los archivos en la galería antes de pulsar F6. Las operaciones se ap
 - **Vídeo** pausa el reproductor al abrir las herramientas. Guarda marcadores con nombre o usa los puntos de repetición A y B. También puedes escribir segundos. La exportación crea un MP4 H.264 con la primera pista de vídeo y, si existe, la primera de audio en AAC. No conserva subtítulos ni pistas adicionales.
 - **Editor** permite guardar un proyecto con recorte, ajustes y trazos sin cambiar el archivo original. Se guarda una versión por ruta en la carpeta Proyectos de los datos de Liv. Para recuperarla, vuelve a editar el original. Si cambia el tamaño del archivo o su fecha de modificación, se rechaza la restauración.
 
-## Instalación y recuperación
+## Instalar y actualizar
 
-Se mantiene el acceso directo del escritorio. El ejecutable, LivTools.py y las cinco DLL de FFmpeg (avcodec-62, avformat-62, avutil-60, swresample-6 y swscale-9) deben estar juntos. Las herramientas adicionales usan el Python 3.12 local con Tk y Pillow. El recorte necesita ffmpeg en PATH. Al compilar, compilar.ps1 ya deja LivTools.py y las DLL junto al ejecutable; necesita la variable FFMPEG_DIR con la carpeta de FFmpeg 8 para desarrollo.
+Abre Liv-Setup.exe desde la página oficial de GitHub. Se instala por usuario en %LOCALAPPDATA%\Programs\Liv. La primera vez descarga unos 91 MB desde FFmpeg-Builds y verifica el motor. No necesitas descargar DLL manualmente. Al instalar otra versión se vuelve a usar el archivo del motor si su huella coincide. Liv comprueba los nuevos paquetes con la clave pública integrada.
+
+Usa el acceso directo creado por el instalador. Si el anterior existe se mantiene y el nuevo se llama «Liv (actualizable)». El ejecutable interno de una carpeta de versión no consulta el canal. Si usabas Abrir con, puedes volver a registrar los formatos desde Ajustes.
+
+En Ajustes → Actualizaciones puedes buscar versiones o desactivar la instalación automática. Al abrir Liv con la opción activada se hace como máximo una consulta automática cada 24 horas. Una descarga verificada entra en uso la próxima vez. Sin conexión, continúa la versión instalada. El modo privado de la galería y las consultas del actualizador tienen controles independientes.
+
+## Recuperación y desinstalación
+
+Cierra Liv antes de cambiar de versión. Liv conserva la versión activa y la anterior en %LOCALAPPDATA%\Programs\Liv\versions, y borra las demás al buscar actualizaciones. Si falta algún archivo, vuelve a ejecutar el instalador y lo repone. Si una versión presenta un fallo, abre temporalmente el liv.exe de la anterior y desactiva las actualizaciones en el iniciador si lo necesitas. Para corregir una entrega se publica una versión superior. El canal no admite retrocesos.
+
+Para desinstalar, cambia primero el programa predeterminado si elegiste Liv. Cierra Liv, retira los accesos de la instalación y elimina sólo %LOCALAPPDATA%\Programs\Liv. Los favoritos, ajustes, proyectos y el índice están en %LOCALAPPDATA%\Liv, una carpeta diferente. Conserva una copia. Esta operación no requiere borrar tus archivos multimedia.
