@@ -9,10 +9,44 @@ pub enum Kind {
     Video,
 }
 
+/// Nombre de archivo en 8 bytes. El texto vive en bloques compartidos que no se liberan: medio millón de
+/// nombres sueltos dejaban la memoria llena de huecos.
+#[derive(Clone, Copy)]
+pub struct Name(&'static [u8; 2]);
+static NAMES: std::sync::Mutex<&'static mut [u8]> = std::sync::Mutex::new(&mut []);
+impl From<&str> for Name {
+    fn from(s: &str) -> Name {
+        // un nombre de Windows no pasa de 255 letras, 765 bytes
+        let n = s.floor_char_boundary(u16::MAX as usize);
+        let mut g = NAMES.lock().unwrap();
+        if g.len() < n + 2 {
+            *g = Box::leak(vec![0u8; (1 << 20).max(n + 2)].into_boxed_slice());
+        }
+        let (a, b) = std::mem::take(&mut *g).split_at_mut(n + 2);
+        *g = b;
+        a[..2].copy_from_slice(&(n as u16).to_le_bytes());
+        a[2..].copy_from_slice(&s.as_bytes()[..n]);
+        // el puntero conserva el permiso sobre el bloque entero, no sólo sobre los dos primeros bytes
+        Name(unsafe { &*(a.as_ptr() as *const [u8; 2]) })
+    }
+}
+impl std::ops::Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        // sólo `From` crea nombres: longitud y luego ese número de bytes de texto válido
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts((self.0 as *const [u8; 2] as *const u8).add(2), u16::from_le_bytes(*self.0) as usize)) }
+    }
+}
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub dir: u32,
-    pub name: std::sync::Arc<str>,
+    pub name: Name,
     pub kind: Kind,
     pub size: u64,
     /// Segundos desde 1970 en hora local.
@@ -30,7 +64,8 @@ pub struct Item {
 pub struct Library {
     pub dirs: Vec<Box<str>>,
     pub items: Vec<Item>,
-    pub by_path: HashMap<u64, u32>,
+    /// posición de cada archivo según la huella de su ruta (que se recalcula: así ocupa 5 bytes y no 17)
+    by_path: hashbrown::HashTable<u32>,
 }
 
 pub const PHOTO_EXT: &[&str] = &[
@@ -146,6 +181,11 @@ pub fn path_hash(dir: &str, name: &str) -> u64 {
     h
 }
 
+/// La tabla usa los bits altos de la huella, que en FNV se reparten peor.
+fn mix(h: u64) -> u64 {
+    (h ^ h >> 32).wrapping_mul(0x9e3779b97f4a7c15)
+}
+
 /// Reparte un recorrido de `n` elementos entre los núcleos y devuelve los trozos en orden.
 pub fn par<T: Send>(n: usize, f: impl Fn(std::ops::Range<usize>) -> T + Sync) -> Vec<T> {
     let k = if n < 4000 { 1 } else { std::thread::available_parallelism().map_or(4, |x| x.get()).min(12) };
@@ -202,20 +242,36 @@ impl Library {
         let it = &self.items[i as usize];
         media_key(path_hash(self.dir(i), &it.name), it.size, it.mtime)
     }
+    /// Copia para guardar en disco, sin la tabla de búsqueda.
+    pub fn snapshot(&self) -> Library {
+        Library { items: self.items.clone(), dirs: self.dirs.clone(), ..Default::default() }
+    }
+    fn hash_of(&self, i: u32) -> u64 {
+        path_hash(self.dir(i), &self.items[i as usize].name)
+    }
     pub fn find(&self, path: &str) -> Option<u32> {
-        self.by_path.get(&hash_full(path)).copied()
+        self.by_hash(hash_full(path))
+    }
+    pub fn by_hash(&self, h: u64) -> Option<u32> {
+        self.by_path.find(mix(h), |&i| self.hash_of(i) == h).copied()
     }
     pub fn reindex(&mut self) {
-        self.by_path.clear();
-        self.by_path.reserve(self.items.len());
-        for (i, it) in self.items.iter().enumerate() {
-            self.by_path.insert(path_hash(&self.dirs[it.dir as usize], &it.name), i as u32);
+        let hs = par(self.items.len(), |r| r.map(|i| self.hash_of(i as u32)).collect::<Vec<_>>()).concat();
+        let mut t = hashbrown::HashTable::with_capacity(hs.len());
+        for (i, h) in hs.iter().enumerate() {
+            match t.entry(mix(*h), |&j: &u32| hs[j as usize] == *h, |&j| mix(hs[j as usize])) {
+                hashbrown::hash_table::Entry::Occupied(mut e) => *e.get_mut() = i as u32,
+                hashbrown::hash_table::Entry::Vacant(e) => {
+                    e.insert(i as u32);
+                }
+            }
         }
+        self.by_path = t;
     }
 
     pub fn upsert(&mut self, dir: &str, mut item: Item) {
         let h = path_hash(dir, &item.name);
-        if let Some(&i) = self.by_path.get(&h) {
+        if let Some(i) = self.by_hash(h) {
             item.dir = self.items[i as usize].dir;
             self.items[i as usize] = item;
             return;
@@ -228,23 +284,33 @@ impl Library {
             }
         };
         item.dir = d;
-        self.by_path.insert(h, self.items.len() as u32);
         self.items.push(item);
+        let Library { dirs, items, by_path } = self;
+        by_path.insert_unique(mix(h), items.len() as u32 - 1, |&i| {
+            let it = &items[i as usize];
+            mix(path_hash(&dirs[it.dir as usize], &it.name))
+        });
     }
 
     pub fn remove(&mut self, path: &str) -> bool {
-        let h = hash_full(path);
-        let Some(i) = self.by_path.remove(&h) else { return false };
-        self.items.swap_remove(i as usize);
-        if let Some(m) = self.items.get(i as usize) {
-            let mh = path_hash(&self.dirs[m.dir as usize], &m.name);
-            self.by_path.insert(mh, i);
+        let Some(i) = self.find(path) else { return false };
+        // el último ocupa su lugar
+        let last = self.items.len() as u32 - 1;
+        let (h, hl) = (self.hash_of(i), self.hash_of(last));
+        if let Ok(e) = self.by_path.find_entry(mix(h), |&j| j == i) {
+            e.remove();
         }
+        if let Some(j) = self.by_path.find_mut(mix(hl), |&j| j == last) {
+            *j = i;
+        }
+        self.items.swap_remove(i as usize);
         true
     }
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
-        let mut b = Vec::with_capacity(self.items.len() * 80);
+        let tmp = file.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        let mut b = Vec::with_capacity(300 << 10);
         b.extend_from_slice(b"LAV2");
         b.extend((self.dirs.len() as u32).to_le_bytes());
         for d in &self.dirs {
@@ -256,6 +322,10 @@ impl Library {
         let mut ord: Vec<&Item> = self.items.iter().collect();
         ord.sort_by_key(|i| (i.date, i.dir));
         for i in ord {
+            if b.len() > 256 << 10 {
+                f.write_all(&b)?;
+                b.clear();
+            }
             b.extend(i.dir.to_le_bytes());
             b.extend((i.name.len() as u16).to_le_bytes());
             b.extend(i.name.as_bytes());
@@ -267,14 +337,14 @@ impl Library {
             b.extend(i.h.to_le_bytes());
             b.extend(i.dur.to_le_bytes());
         }
-        let tmp = file.with_extension("tmp");
-        std::fs::File::create(&tmp)?.write_all(&b)?;
+        f.write_all(&b)?;
+        drop(f);
         std::fs::rename(tmp, file)
     }
 
     pub fn load(file: &Path) -> Option<Library> {
-        let mut b = Vec::new();
-        std::fs::File::open(file).ok()?.read_to_end(&mut b).ok()?;
+        // proyectado: se lee sin copiarlo a memoria
+        let b = unsafe { memmap2::Mmap::map(&std::fs::File::open(file).ok()?).ok()? };
         let mut r = Rd { b: &b, p: 0 };
         if r.take(4)? != b"LAV2" {
             return None;
@@ -517,7 +587,7 @@ mod tests {
         for i in 0..50 {
             l.upsert(
                 if i % 2 == 0 { "C:\\a" } else { "D:\\Ñandú" },
-                Item { dir: 0, name: format!("f{i}.jpg").into(), kind: Kind::Photo, size: i, mtime: 5, date: 6, w: 7, h: 8, dur: 1.5, probed: true, cloud: false },
+                Item { dir: 0, name: format!("f{i}.jpg").as_str().into(), kind: Kind::Photo, size: i, mtime: 5, date: 6, w: 7, h: 8, dur: 1.5, probed: true, cloud: false },
             );
         }
         assert!(l.remove("d:\\Ñandú\\F1.JPG"));
@@ -527,6 +597,14 @@ mod tests {
         let m = Library::load(&f).unwrap();
         std::fs::remove_file(&f).unwrap();
         assert_eq!(m.items.len(), 49);
+        // quitar y poner sin parar no pierde a nadie
+        let mut z = m.clone();
+        for i in (0..50).step_by(3) {
+            z.remove(&if i % 2 == 0 { format!("c:\\A\\F{i}.jpg") } else { format!("D:\\Ñandú\\f{i}.jpg") });
+        }
+        assert_eq!(z.items.len(), 32);
+        assert!((0..32).all(|i| z.find(&z.path(i)) == Some(i)));
+        assert!(!z.remove("C:\\a\\f0.jpg"));
         // al guardar se reordena por fecha: se compara por ruta, no por posición
         for i in 0..49 {
             let j = m.find(&l.path(i)).expect("falta en el índice");

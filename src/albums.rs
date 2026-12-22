@@ -135,11 +135,11 @@ pub fn smart_name(n: &str) -> u32 {
 fn norm(d: &str) -> &str {
     d.trim_end_matches('\\')
 }
-/// Nombre visible de una carpeta («Disco D:» para la raíz de un disco).
+/// Nombre visible de una carpeta («Backup (E:)» para la raíz de un disco).
 pub fn dir_name(d: &str) -> String {
     let d = norm(d);
     let n = split_path(d).1;
-    if n.is_empty() || n.ends_with(':') { format!("Disco {d}") } else { n.into() }
+    if n.is_empty() || n.ends_with(':') { crate::scan::drive_name(d.chars().next().unwrap_or('?')) } else { n.into() }
 }
 
 pub const CARD_GAP: f32 = 16.0;
@@ -266,7 +266,7 @@ impl App {
                 for (c, mut v) in by {
                     Self::sort_cards(&mut v, self.set.sort, self.set.desc);
                     let n = self.cards.len();
-                    self.sects.push(Sect { title: format!("Disco {c}:"), start: n, end: n + v.len(), y: 0.0 });
+                    self.sects.push(Sect { title: crate::scan::drive_name(c), start: n, end: n + v.len(), y: 0.0 });
                     self.cards.append(&mut v);
                 }
                 self.sects.retain(|s| s.end > s.start);

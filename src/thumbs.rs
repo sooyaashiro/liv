@@ -10,7 +10,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const SIDE: u32 = 400;
-const MAX_TEX: usize = 520;
+/// Memoria de vídeo para miniaturas; lo que está a la vista no se quita aunque se pase.
+const BUDGET: usize = 110 << 20;
 
 #[derive(Clone, Copy)]
 struct Rec {
@@ -102,6 +103,7 @@ pub struct Slot {
     pub avg: Color32,
     pub born: f64,
     used: u64,
+    bytes: usize,
 }
 
 pub struct Thumbs {
@@ -178,6 +180,16 @@ fn worker(sh: Arc<Shared>, tx: Sender<Done>, ctx: egui::Context, video: bool, ma
                     Some(r) => {
                         g.busy.insert(r.key);
                         break r;
+                    }
+                    // sin videos que mirar, el motor de miniaturas se apaga y devuelve su memoria
+                    None if grab.is_some() => {
+                        let (h, t) = sh.cv.wait_timeout(g, std::time::Duration::from_secs(6)).unwrap();
+                        g = h;
+                        if t.timed_out() && g.video.is_empty() {
+                            drop(g);
+                            grab = None;
+                            g = sh.q.lock().unwrap();
+                        }
                     }
                     None => g = sh.cv.wait(g).unwrap(),
                 }
@@ -287,6 +299,8 @@ impl Thumbs {
             if !d.path.is_empty() && d.w > 0 {
                 learned.push((d.path, d.w, d.h, d.dur));
             }
+            // con sus reducciones, una textura ocupa un tercio más
+            let bytes = d.img.as_ref().map_or(0, |i| i.pixels().len() * 16 / 3);
             let (tex, avg) = match d.img {
                 Some(img) => {
                     let avg = average(&img);
@@ -295,7 +309,7 @@ impl Thumbs {
                 }
                 None => (None, Color32::TRANSPARENT),
             };
-            self.slots.insert(d.key, Slot { tex, avg, born: now, used: self.frame });
+            self.slots.insert(d.key, Slot { tex, avg, born: now, used: self.frame, bytes });
             if t0.elapsed().as_micros() > 2500 {
                 break;
             }
@@ -303,13 +317,15 @@ impl Thumbs {
         if !self.ready.is_empty() {
             ctx.request_repaint();
         }
-        if self.slots.len() > MAX_TEX + 60 {
-            let mut v: Vec<(u64, u64)> = self.slots.iter().map(|(k, s)| (s.used, *k)).collect();
+        let mut sum: usize = self.slots.values().map(|s| s.bytes + 256).sum();
+        if sum > BUDGET + BUDGET / 8 {
+            let mut v: Vec<(u64, u64)> = self.slots.iter().filter(|(_, s)| s.used + 2 < self.frame).map(|(k, s)| (s.used, *k)).collect();
             v.sort_unstable();
-            for (u, k) in v.into_iter().take(self.slots.len() - MAX_TEX) {
-                if u + 2 < self.frame {
-                    self.slots.remove(&k);
+            for (_, k) in v {
+                if sum <= BUDGET {
+                    break;
                 }
+                sum -= self.slots.remove(&k).map_or(0, |s| s.bytes + 256);
             }
             self.last.clear();
         }

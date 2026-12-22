@@ -48,10 +48,16 @@ Las pruebas se pasan con `.\compilar.ps1 test`.
 
 | Tecla | Acción |
 | --- | --- |
+| Clic | Abrir (en Ajustes se puede pasar a doble clic) |
+| Mantener el clic, o el círculo de la esquina | Seleccionar |
+| Arrastrar desde un hueco | Recuadro de selección (`Ctrl` invierte lo que toca) |
+| Arrastrar una foto o video | Llevarlo a otra carpeta o programa (`Ctrl` copia, `Mayús` mueve) |
+| Arrastrar con clic derecho | Al soltar, Windows pregunta si mover o copiar |
 | `←` `→` | Anterior y siguiente · ±5 s en video |
 | `Espacio` | Presentación · reproducir o pausar |
 | `E` | Editar la foto |
 | `F` | Pantalla completa |
+| Clic fuera de la foto, `Esc` | Volver un paso atrás |
 | `L` · `I` · `Supr` | Favorito · detalles · papelera |
 | `M4` / `M5`, `Alt`+flechas | Atrás y adelante |
 

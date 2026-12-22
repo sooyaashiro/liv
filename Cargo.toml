@@ -1,6 +1,6 @@
 [package]
 name = "liv"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Galería de fotos y videos ultrarrápida, con reproductor y editor"
 license = "MIT"
@@ -10,6 +10,7 @@ repository = "https://github.com/sooyaashiro/liv"
 eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
 egui_glow = "0.38.1"
 libloading = "0.8"
+hashbrown = { version = "0.17", default-features = false }
 memmap2 = "0.9"
 notify = "9"
 rfd = "0.18"
@@ -23,7 +24,7 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 
 [dependencies.windows]
 version = "0.62"
-features = ["Win32_Foundation","Win32_Graphics_Imaging","Win32_Graphics_Dwm","Win32_Graphics_Gdi","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Shell","Win32_UI_Controls","Win32_UI_Shell_Common","Win32_UI_WindowsAndMessaging","Win32_Storage_FileSystem","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Ole","Win32_System_Threading","Win32_System_Power","Win32_System_Time","Win32_System_Registry"]
+features = ["Win32_Foundation","Win32_Graphics_Imaging","Win32_Graphics_Dwm","Win32_Graphics_Gdi","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Shell","Win32_UI_Controls","Win32_UI_Shell_Common","Win32_UI_WindowsAndMessaging","Win32_Storage_FileSystem","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Ole","Win32_System_SystemServices","Win32_System_Threading","Win32_System_Power","Win32_System_Time","Win32_System_Registry"]
 
 [profile.release]
 opt-level = 3

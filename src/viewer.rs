@@ -143,6 +143,9 @@ pub struct Viewer {
     shader: Option<String>,
     reapply: bool,
     fitpx: f32,
+    /// se pulsó fuera de la foto (al soltar ahí mismo, sale) y cuándo fue la última salida
+    out: bool,
+    out_at: f64,
     pub edit: Option<Box<crate::editor::Editor>>,
 }
 
@@ -187,6 +190,8 @@ impl Viewer {
             shader: None,
             reapply: false,
             fitpx: 1.0,
+            out: false,
+            out_at: now,
             edit: None,
             asked: Some(std::time::Instant::now()),
         }
@@ -467,6 +472,18 @@ impl App {
     }
 
     /// Devuelve si empezó a cerrarse ahora.
+    /// Un paso atrás: el panel, la pantalla completa, la miniventana y, por último, el visor.
+    fn step_out(&mut self, ctx: &Context, v: &mut Viewer, now: f64) {
+        if v.tab.is_some() {
+            v.tab = None;
+        } else if Self::fullscreen(ctx) {
+            Self::toggle_full(ctx);
+        } else if self.pip.is_some() {
+            self.toggle_pip(ctx, v);
+        } else {
+            self.close_viewer(ctx, v, now);
+        }
+    }
     pub fn close_viewer(&mut self, ctx: &Context, v: &mut Viewer, now: f64) -> bool {
         if v.closing.is_some() {
             return false;
@@ -482,6 +499,7 @@ impl App {
             self.toggle_pip(ctx, v);
         }
         v.closing = Some(now);
+        self.pick_path(v.path());
         v.tab = None;
         self.set.save();
         self.future.push(crate::app::Ahead::File(v.path().to_string())); // «adelante» lo reabre
@@ -726,7 +744,7 @@ impl App {
                 v.pan = p - (p - v.pan) * (z / v.z);
                 v.z = z;
             }
-            if stage.double_clicked() {
+            if stage.double_clicked() && !v.out && now - v.out_at > 0.6 {
                 Self::toggle_full(&ctx);
             } else if stage.dragged_by(PointerButton::Primary) && v.z > 1.0 {
                 v.pan += stage.drag_delta();
@@ -778,6 +796,23 @@ impl App {
             // alineado al píxel: a tamaño de pantalla se ve exacto
             let m = ((c - half) * ppp).round() / ppp;
             c = m + half;
+        }
+        // un clic fuera de la foto sale. No cuentan las barras ni un clic fallido junto a las flechas, ni el
+        // segundo clic de quien pulsa dos veces
+        if !blocked && v.closing.is_none() {
+            let side = if v.rot.rem_euclid(2) == 1 { vec2(half.y, half.x) } else { half };
+            let photo = Rect::from_center_size(c, side * 2.0).expand(4.0);
+            let far = |p: Pos2| {
+                let arrow = (p.y - full.center().y).abs() < 50.0 && (p.x < free.left() + 84.0 || p.x > free.right() - 84.0);
+                !photo.contains(p) && !arrow && p.x < free.right() && p.y > free.top() + 54.0 && p.y < free.bottom() - 96.0
+            };
+            if ui.input(|i| i.pointer.button_pressed(PointerButton::Primary)) {
+                v.out = t >= 1.0 && now - v.out_at > 0.45 && stage.contains_pointer() && ui.input(|i| i.pointer.press_origin()).map_or(false, far);
+            }
+            if stage.clicked() && v.out && stage.interact_pointer_pos().map_or(false, far) {
+                v.out_at = now;
+                self.step_out(&ctx, v, now);
+            }
         }
         if t > 0.99 && !fs && v.rot.rem_euclid(4) == 0 {
             shadow(ui.painter(), Rect::from_center_size(c, half * 2.0).intersect(full), 2, 34, Color32::from_black_alpha(90));
@@ -1737,16 +1772,7 @@ impl App {
             }
         }
         if k(Key::Escape) {
-            if v.tab.is_some() {
-                v.tab = None;
-            } else if fs {
-                Self::toggle_full(&ctx);
-            } else if self.pip.is_some() {
-                self.toggle_pip(&ctx, v);
-            } else {
-                self.close_viewer(&ctx, v, now);
-            }
-            return;
+            return self.step_out(&ctx, v, now);
         }
         if k(Key::F) || k(Key::F11) {
             Self::toggle_full(&ctx);

@@ -46,13 +46,14 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let s = settings::Settings::load();
+    let win = s.open_size.unwrap_or(s.win);
     let icon = egui::IconData { rgba: include_bytes!("../assets/icono64.rgba").to_vec(), width: 64, height: 64 };
     let vp = egui::ViewportBuilder::default()
         .with_title("Liv")
         .with_app_id("Liv")
-        .with_inner_size([s.win[0].max(640.0), s.win[1].max(420.0)])
+        .with_inner_size([win[0].max(640.0), win[1].max(420.0)])
         .with_min_inner_size([560.0, 380.0])
-        .with_maximized(s.maximized)
+        .with_maximized(s.maximized && s.open_size.is_none())
         .with_decorations(false)
         .with_transparent(true)
         .with_icon(icon);

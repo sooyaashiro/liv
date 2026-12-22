@@ -23,15 +23,21 @@ impl Preview {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let mut g: Option<Grabber> = None;
+            let mut idle = 0;
             loop {
                 let mut m = match qrx.recv_timeout(Duration::from_secs(4)) {
                     Ok(m) => m,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         g.as_mut().map(|g| g.close()); // no retener el archivo
+                        idle += 1;
+                        if idle > 4 {
+                            g = None;
+                        }
                         continue;
                     }
                     Err(_) => return,
                 };
+                idle = 0;
                 // sólo interesa la última petición
                 while let Ok(n) = qrx.try_recv() {
                     if let Msg::Close(a) = &m {

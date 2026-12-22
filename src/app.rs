@@ -118,6 +118,7 @@ pub struct App {
     /// ratón y teclado simulados por el guion de prueba
     inject: Vec<Event>,
     inject2: Vec<Event>,
+    demo_mods: Modifiers,
     ids_ok: bool,
     asked_close: bool,
     boot: u8,
@@ -136,12 +137,28 @@ pub struct App {
     assoc: Option<(usize, usize)>,
     counts: [usize; 4],
     drive_counts: HashMap<char, usize>,
+    /// desplazamiento de la barra lateral, cuando no cabe entera
+    side_scroll: f32,
     scroll: f32,
     target: f32,
     pub sel: HashSet<u64>,
     cursor: Option<usize>,
     anchor: usize,
     band: Option<Pos2>,
+    /// lo que ya estaba elegido al empezar el recuadro o el barrido
+    base: std::collections::HashSet<u64>,
+    /// con Ctrl, el recuadro invierte lo que toca
+    flip: bool,
+    /// lo que un clic sobre algo ya elegido deja para cuando se suelte el botón
+    release: Option<(usize, bool)>,
+    /// miniatura bajo el botón pulsado: si se mueve se la lleva; si se mantiene quieta, se elige
+    grab: Option<Grab>,
+    /// el recuadro del cursor sólo se ve al moverse con el teclado
+    kb: bool,
+    /// archivos que se están llevando fuera de la app; se espera un cuadro para que se vea la selección
+    carry: Option<(Vec<String>, u64, u8, PointerButton)>,
+    carried: Option<Instant>,
+    after: Vec<Event>,
     hover: Option<(usize, f64)>,
     history: Vec<(Source, f32)>,
     /// lo que se deshizo con «atrás», para poder volver con «adelante»
@@ -161,6 +178,7 @@ pub struct App {
     exif_for: String,
     lib_dirty: Option<Instant>,
     cornered: bool,
+    small: bool,
     hwnd: Option<windows::Win32::Foundation::HWND>,
     /// material pedido a Windows y si no lo admite
     glass: Option<(u8, bool)>,
@@ -183,6 +201,8 @@ struct Demo {
 impl App {
     pub fn new(cc: &eframe::CreationContext, t0: Instant, open: Vec<String>) -> App {
         let ctx = &cc.egui_ctx;
+        // el mismo ritmo de doble clic que tenga puesto Windows
+        ctx.options_mut(|o| o.input_options.max_double_click_delay = winutil::double_click());
         theme::install_fonts(ctx);
         let set = Settings::load();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -236,6 +256,7 @@ impl App {
             lay_ids: vec![],
             inject: vec![],
             inject2: vec![],
+            demo_mods: Modifiers::NONE,
             ids_ok: false,
             asked_close: false,
             boot: 0,
@@ -252,12 +273,21 @@ impl App {
             assoc: None,
             counts: [0; 4],
             drive_counts: HashMap::new(),
+            side_scroll: 0.0,
             scroll: 0.0,
             target: 0.0,
             sel: HashSet::new(),
             cursor: None,
             anchor: 0,
             band: None,
+            base: Default::default(),
+            flip: false,
+            release: None,
+            grab: None,
+            kb: false,
+            carry: None,
+            carried: None,
+            after: vec![],
             hover: None,
             history: vec![],
             future: vec![],
@@ -274,6 +304,7 @@ impl App {
             exif_for: String::new(),
             lib_dirty: None,
             cornered: false,
+            small: false,
             hwnd: None,
             glass: None,
             no_glass: false,
@@ -389,7 +420,7 @@ impl App {
                 }
                 Msg::Probed(v) => {
                     for (h, m) in v {
-                        if let Some(&i) = self.lib.by_path.get(&h) {
+                        if let Some(i) = self.lib.by_hash(h) {
                             let it = &mut self.lib.items[i as usize];
                             let old = (it.date, it.w, it.h);
                             m.apply(it);
@@ -446,7 +477,7 @@ impl App {
 
     fn save_lib(&mut self) {
         self.lib_dirty = None;
-        let l = Library { items: self.lib.items.clone(), dirs: self.lib.dirs.clone(), ..Default::default() };
+        let l = self.lib.snapshot();
         std::thread::spawn(move || {
             let _ = l.save(&data_dir().join("indice.bin"));
         });
@@ -628,7 +659,7 @@ impl App {
                         e if e.len() > 8 => "Sin extensión".into(),
                         e => e.to_uppercase(),
                     },
-                    6 => format!("Disco {}:", self.lib.dirs[it.dir as usize].chars().next().unwrap_or('?').to_ascii_uppercase()),
+                    6 => scan::drive_name(self.lib.dirs[it.dir as usize].chars().next().unwrap_or('?')),
                     _ => {
                         let d = &self.lib.dirs[it.dir as usize];
                         format!("{}  ·  {}", albums::dir_name(d), split_path(d.trim_end_matches('\\')).0)
@@ -1055,10 +1086,26 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut Ui, r: Rect) {
         let th = self.th;
-        let mut y = r.top() + 6.0;
+        let mut ds: Vec<_> = self.drive_counts.iter().map(|(a, b)| (*a, *b)).collect();
+        ds.sort_unstable();
+        // en ventanas bajas las filas se aprietan un poco; si ni así caben, la barra se desplaza
+        let need = 12.0 + 8.0 * 36.0 + 3.0 * 38.0 + (4 + ds.len()) as f32 * 34.0;
+        let area = Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - 34.0));
+        let k = (area.height() / need).clamp(0.86, 1.0);
+        let over = (need * k - area.height()).max(0.0);
+        if ui.rect_contains_pointer(area) && over > 0.0 {
+            self.side_scroll -= Self::wheel(ui).0 * 60.0;
+        }
+        self.side_scroll = self.side_scroll.clamp(0.0, over);
+        let sc = ui.ctx().animate_value_with_time(Id::unique("lado-y"), self.side_scroll, 0.12);
+        let whole = ui;
+        let mut inner = whole.new_child(UiBuilder::new().id_salt("lado-filas").max_rect(area));
+        inner.set_clip_rect(area.intersect(whole.clip_rect()));
+        let ui = &mut inner;
+        let mut y = r.top() + 6.0 - sc;
         let mut row = |h: f32| {
-            let q = Rect::from_min_size(pos2(r.left() + 10.0, y), vec2(r.width() - 18.0, h));
-            y += h + 2.0;
+            let q = Rect::from_min_size(pos2(r.left() + 10.0, y), vec2(r.width() - 18.0, h * k));
+            y += (h + 2.0) * k;
             q
         };
         let sec = |ui: &mut Ui, q: Rect, s: &str| {
@@ -1085,13 +1132,15 @@ impl App {
         }
         let q = row(36.0);
         sec(ui, q, "Discos");
-        let mut ds: Vec<_> = self.drive_counts.iter().map(|(a, b)| (*a, *b)).collect();
-        ds.sort_unstable();
         for (d, n) in ds {
             let q = row(32.0);
-            if q.bottom() < r.bottom() - 40.0 {
-                self.side_item(ui, q, ic::DISK, &format!("Disco {d}:"), Some(n), Source::Browse(format!("{d}:")));
-            }
+            self.side_item(ui, q, ic::DISK, &scan::drive_name(d), Some(n), Source::Browse(format!("{d}:")));
+        }
+        let ui = whole;
+        if over > 0.0 {
+            let h = area.height() * area.height() / (area.height() + over);
+            let t = area.top() + (area.height() - h) * sc / over;
+            ui.painter().rect_filled(Rect::from_min_size(pos2(r.right() - 5.0, t), vec2(3.0, h)), 1.5, th.sub.gamma_multiply(0.35));
         }
         // estado
         let run = self.scanner.running.load(std::sync::atomic::Ordering::Relaxed);
@@ -1121,8 +1170,7 @@ impl App {
             Source::Albums => "Álbumes".into(),
             Source::Smart(k) => SMART[*k as usize].0.into(),
             Source::Dir(d) | Source::Browse(d) => {
-                let n = split_path(d.trim_end_matches('\\')).1;
-                if n.is_empty() || n.ends_with(':') { format!("Disco {}", d.trim_end_matches('\\')) } else { n.into() }
+                albums::dir_name(d)
             }
         }
     }
@@ -1130,7 +1178,7 @@ impl App {
     fn header(&mut self, ui: &mut Ui, r: Rect) {
         let th = self.th;
         let y = r.center().y;
-        if !self.sel.is_empty() {
+        if self.sel.len() >= self.many() {
             let on = self.selected();
             let bytes: u64 = on.iter().filter_map(|p| self.lib.find(p)).map(|i| self.lib.items[i as usize].size).sum();
             let x = Rect::from_center_size(pos2(r.left() + 14.0, y), vec2(30.0, 30.0));
@@ -1301,7 +1349,8 @@ impl App {
         let area = Rect::from_min_max(r.min, pos2(r.right() - bar, r.bottom()));
         self.do_layout(area.width());
         let max = (self.lay.height - r.height() + 24.0).max(0.0);
-        let resp = ui.interact(area, Id::unique("rejilla"), Sense::click_and_drag());
+        // el margen izquierdo también cuenta: es el sitio más cómodo para empezar un recuadro
+        let resp = ui.interact(Rect::from_min_max(area.min - vec2(15.0, 0.0), area.max), Id::unique("rejilla"), Sense::click_and_drag());
         let ptr = ui.input(|i| i.pointer.hover_pos()).filter(|p| live && r.contains(*p) && ctx.layer_id_at(*p).map_or(true, |l| l == ui.layer_id()));
         let blocked = self.menu.is_some() || self.dialog.is_some();
         if ptr.is_some() && !blocked {
@@ -1457,7 +1506,7 @@ impl App {
                 clip.circle_filled(c, 11.0, Color32::from_black_alpha(110));
                 clip.text(c, Align2::CENTER_CENTER, ic::HEART_FILL, icon(11.0), rgbc(0xf0a6ff));
             }
-            let chk = ht.max(st).max(if self.sel.is_empty() { 0.0 } else { 0.75 });
+            let chk = ht.max(st).max(if self.sel.len() < self.many() { 0.0 } else { 0.75 });
             if chk > 0.0 {
                 let c = pos2(q2.left() + 18.0, q2.top() + 18.0);
                 clip.circle_filled(c, 10.0, Color32::from_black_alpha((90.0 * chk) as u8).lerp_to_gamma(th.accent, st));
@@ -1468,7 +1517,7 @@ impl App {
             }
             if st > 0.0 {
                 clip.rect_stroke(q2, rad, Stroke::new(3.0 * st, th.accent), StrokeKind::Outside);
-            } else if self.cursor == Some(n) {
+            } else if self.cursor == Some(n) && (self.kb || self.menu.is_some()) {
                 clip.rect_stroke(q2, rad, Stroke::new(2.0, th.accent), StrokeKind::Outside);
             }
         }
@@ -1485,67 +1534,227 @@ impl App {
 
         // ratón
         let mods = ui.input(|i| i.modifiers);
-        if resp.clicked() && !blocked {
+        let down = ui.input(|i| i.pointer.press_origin());
+        let tile_at = |s: &Self, p: Pos2| s.lay.visible(s.scroll, s.scroll + r.height()).find(|&i| at(s.lay.tiles[i]).contains(p));
+        // Como en el Explorador: se elige al pulsar, el doble clic abre, arrastrar una miniatura se la lleva
+        // y arrastrar desde un hueco dibuja un recuadro
+        let pressed = |b| resp.contains_pointer() && !blocked && live && ui.input(|i| i.pointer.button_pressed(b));
+        let one = self.set.one_click;
+        let on_box = |s: &Self, n: usize, p: Pos2| {
+            let q = at(s.lay.tiles[n]);
+            p.x < q.left() + 34.0 && p.y < q.top() + 34.0
+        };
+        if pressed(PointerButton::Primary) {
             ui.memory_mut(|m| m.stop_text_input());
-            if let (Some(n), Some(p)) = (hovered, resp.interact_pointer_pos()) {
-                let id = self.lay_ids[n];
-                let q = at(self.lay.tiles[n]);
-                let box_hit = p.x < q.left() + 34.0 && p.y < q.top() + 34.0;
-                if mods.shift {
-                    let (a, b) = (self.anchor.min(n), self.anchor.max(n));
-                    self.sel.extend(self.lay_ids[a..=b.min(self.lay_ids.len() - 1)].iter());
-                } else if mods.command || box_hit || !self.sel.is_empty() {
-                    if !self.sel.remove(&id) {
-                        self.sel.insert(id);
+            self.release = None;
+            self.grab = None;
+            self.kb = false;
+            match down.and_then(|p| Some((tile_at(self, p)?, p))) {
+                Some((n, p)) => {
+                    // en el circulito ya se elige al pulsar
+                    self.grab = Some(Grab { n, button: PointerButton::Primary, at: p, since: now, held: !one || on_box(self, n, p) || mods.any() });
+                    let id = self.lay_ids[n];
+                    let had = self.sel.contains(&id);
+                    if mods.shift {
+                        self.pick_range(n, mods.command);
+                    } else {
+                        if mods.command || on_box(self, n, p) {
+                            if had {
+                                self.release = Some((n, false)); // se quita al soltar: quizá se la quiera llevar
+                            } else {
+                                self.sel.insert(id);
+                            }
+                        } else if !one {
+                            if had {
+                                self.release = Some((n, true));
+                            } else {
+                                self.pick_only(n);
+                            }
+                        }
+                        self.anchor = n;
                     }
-                    self.anchor = n;
-                } else {
                     self.cursor = Some(n);
-                    self.open_at(&ctx, n, Some(q));
                 }
-            } else {
-                self.sel.clear();
-                self.cursor = None;
-            }
-        }
-        if resp.secondary_clicked() {
-            if let Some(n) = hovered {
-                let id = self.lay_ids[n];
-                if !self.sel.contains(&id) {
+                None if !mods.shift && !mods.command => {
                     self.sel.clear();
+                    self.cursor = None;
                 }
-                let on = if self.sel.is_empty() { vec![self.lib.path(self.list[n])] } else { self.selected() };
-                self.cursor = Some(n);
-                let pos = resp.interact_pointer_pos().unwrap_or_default();
-                self.media_menu(&ctx, pos, on, true);
+                None => {}
             }
         }
-        // selección por recuadro
-        if resp.drag_started_by(PointerButton::Primary) {
-            self.band = ui.input(|i| i.pointer.press_origin()).map(|p| p - org);
+        if pressed(PointerButton::Secondary) {
+            self.kb = false;
+            match down.and_then(|p| tile_at(self, p)) {
+                Some(n) => {
+                    if !one && !self.sel.contains(&self.lay_ids[n]) {
+                        self.pick_only(n);
+                    }
+                    self.cursor = Some(n);
+                    self.grab = down.map(|at| Grab { n, button: PointerButton::Secondary, at, since: now, held: true });
+                }
+                None => self.sel.clear(),
+            }
+        }
+        let mut held = false;
+        if let Some(mut g) = self.grab.take().filter(|g| g.n < self.lay_ids.len()) {
+            let far = ui.input(|i| i.pointer.latest_pos()).map_or(false, |p| p.distance(g.at) > 6.0);
+            let on = ui.input(|i| i.pointer.button_down(g.button));
+            if on && far && !blocked {
+                self.release = None;
+                let all = self.sel.contains(&self.lay_ids[g.n]);
+                let on = if all { self.selected() } else { vec![self.lib.path(self.list[g.n])] };
+                self.carry = Some((on, self.lib.key(self.list[g.n]), 1, g.button));
+                ctx.request_repaint();
+            } else {
+                let id = self.lay_ids[g.n];
+                if !g.held && now - g.since >= HOLD {
+                    g.held = true;
+                    if !self.sel.insert(id) {
+                        self.release = Some((g.n, false));
+                    }
+                    self.anchor = g.n;
+                    ctx.request_repaint();
+                } else if !g.held {
+                    ctx.request_repaint_after_secs((HOLD - (now - g.since)).max(0.005) as f32);
+                }
+                held = g.held && one;
+                if on {
+                    self.grab = Some(g);
+                } else if held && !resp.clicked() {
+                    // egui no llama clic a uno muy largo, pero al soltar también se quita
+                    if let Some((n, false)) = self.release.take() {
+                        self.sel.remove(&self.lay_ids[n]);
+                    }
+                }
+            }
+        }
+        if resp.clicked() && !blocked {
+            let hit = resp.interact_pointer_pos().and_then(|p| Some((tile_at(self, p)?, p)));
+            if let Some((n, only)) = self.release.take().filter(|r| hit.map_or(false, |h| h.0 == r.0)) {
+                if only {
+                    self.pick_only(n);
+                } else {
+                    self.sel.remove(&self.lay_ids[n]);
+                }
+            }
+            if let Some((n, p)) = hit.filter(|h| !mods.shift && !mods.command && !on_box(self, h.0, h.1)) {
+                if if one { !held } else { resp.double_clicked() } {
+                    if one {
+                        self.cursor = Some(n);
+                    } else {
+                        self.pick_only(n);
+                    }
+                    self.open_at(&ctx, n, Some(at(self.lay.tiles[n])));
+                }
+                let _ = p;
+            }
+        }
+        if resp.secondary_clicked() && !blocked {
+            let pos = resp.interact_pointer_pos().unwrap_or_default();
+            if let Some(n) = tile_at(self, pos) {
+                let on = if self.sel.contains(&self.lay_ids[n]) { self.selected() } else { vec![self.lib.path(self.list[n])] };
+                self.cursor = Some(n);
+                self.media_menu(&ctx, pos, on, true);
+            } else if !self.list.is_empty() {
+                self.empty_menu(&ctx, pos);
+            }
+        }
+        if resp.drag_started_by(PointerButton::Primary) && !blocked && down.map_or(false, |p| tile_at(self, p).is_none()) {
+            self.band = down.map(|p| p - org);
+            self.base = if mods.command || mods.shift { self.sel.clone() } else { Default::default() };
+            self.flip = mods.command;
         }
         if let (Some(a), Some(p)) = (self.band, ui.input(|i| i.pointer.latest_pos())) {
             let b = p - org;
             let q = Rect::from_two_pos(a, b);
-            if !mods.command {
-                self.sel.clear();
-            }
+            self.sel = self.base.clone();
             for n in self.lay.visible(q.top(), q.bottom()) {
                 if self.lay.tiles[n].intersects(q) {
-                    self.sel.insert(self.lay_ids[n]);
+                    let id = self.lay_ids[n];
+                    if !(self.flip && self.sel.remove(&id)) {
+                        self.sel.insert(id);
+                    }
                 }
             }
-            clip.rect(at(q), 4.0, th.accent.gamma_multiply(0.18), Stroke::new(1.2, th.accent), StrokeKind::Inside);
+            let wide = ui.painter().with_clip_rect(Rect::from_min_max(r.min - vec2(15.0, 0.0), r.max));
+            wide.rect(at(q), 4.0, th.accent.gamma_multiply(0.18), Stroke::new(1.2, th.accent), StrokeKind::Inside);
+            if !ui.input(|i| i.pointer.any_down()) {
+                self.band = None;
+            } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.sel = std::mem::take(&mut self.base);
+                self.band = None;
+            }
+        }
+        // cerca del borde, la galería avanza sola
+        if let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|_| self.band.is_some()) {
             let edge = if p.y < r.top() + 30.0 { p.y - r.top() - 30.0 } else if p.y > r.bottom() - 30.0 { p.y - r.bottom() + 30.0 } else { 0.0 };
             if edge != 0.0 {
                 self.target += edge.clamp(-60.0, 60.0) * dt * 22.0;
                 ctx.request_repaint();
             }
-            if !ui.input(|i| i.pointer.primary_down()) {
-                self.band = None;
-            }
         }
         self.timeline(ui, Rect::from_min_max(pos2(area.right(), r.top()), r.max), max, r.height());
+    }
+
+    /// Al volver del visor queda elegido lo último que se vio, no lo primero que se abrió.
+    pub fn pick_path(&mut self, p: &str) {
+        let n = self.lib.find(p).and_then(|i| self.list.iter().position(|x| *x == i));
+        match n.filter(|n| *n < self.lay_ids.len()) {
+            // si un clic abre, volver no debe dejar nada marcado
+            Some(n) if self.set.one_click => self.cursor = Some(n),
+            Some(n) => self.pick_only(n),
+            None => self.sel.clear(),
+        }
+    }
+    /// Cuántas elegidas hacen falta para mostrar las casillas y las acciones.
+    fn many(&self) -> usize {
+        if self.set.one_click { 1 } else { 2 }
+    }
+    fn pick_only(&mut self, n: usize) {
+        self.sel.clear();
+        self.sel.insert(self.lay_ids[n]);
+        self.anchor = n;
+        self.cursor = Some(n);
+    }
+    /// Del último elegido hasta `n`; con `add`, sin soltar lo demás.
+    fn pick_range(&mut self, n: usize, add: bool) {
+        if !add {
+            self.sel.clear();
+        }
+        let last = self.lay_ids.len().saturating_sub(1);
+        let (a, b) = (self.anchor.min(n), self.anchor.max(n).min(last));
+        self.sel.extend(self.lay_ids.get(a..=b).unwrap_or_default());
+    }
+
+    /// Menú de un hueco vacío de la galería.
+    fn empty_menu(&mut self, ctx: &Context, pos: Pos2) {
+        let mut v = vec![mi(ic::CHECK, "Seleccionar todo", "Ctrl+A", Act::SelectAll), sep()];
+        for (i, n) in ["Ordenar por fecha", "Ordenar por nombre", "Ordenar por tamaño"].into_iter().enumerate() {
+            v.push(MenuItem { on: self.set.sort == i as u8, ..mi(ic::SORT, n, "", Act::Sort(i as u8)) });
+        }
+        v.push(mi(if self.set.desc { ic::UP } else { ic::DOWN }, "Invertir el orden", "", Act::Order(!self.set.desc)));
+        v.push(sep());
+        v.push(mi(ic::REFRESH, "Volver a explorar", "F5", Act::Rescan));
+        self.open_menu(ctx, pos, v, vec![]);
+    }
+
+    fn carry_out(&mut self, ctx: &Context) {
+        let Some((paths, key, wait, button)) = self.carry.take() else { return };
+        if wait > 0 {
+            self.carry = Some((paths, key, wait - 1, button));
+            ctx.request_repaint();
+            return;
+        }
+        if self.demo.is_some() {
+            eprintln!("arrastre {button:?}: {}", paths.iter().map(|p| split_path(p).1).collect::<Vec<_>>().join(", "));
+        } else {
+            winutil::drag_files(self.hwnd, &paths, self.thumbs.image(key));
+            self.carried = Some(Instant::now());
+        }
+        // Windows se quedó con el «soltar» del botón: hay que contárselo a la interfaz
+        let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        self.after = vec![Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE }, Event::PointerGone, Event::ModifiersChanged(Modifiers::NONE)];
+        ctx.request_repaint();
     }
 
     fn timeline(&mut self, ui: &mut Ui, r: Rect, max: f32, page: f32) {
@@ -1741,18 +1950,21 @@ impl App {
         }
         if let Some(i) = to {
             self.cursor = Some(i);
+            self.kb = true;
             if shift {
-                self.sel.insert(self.lay_ids[i]);
+                self.pick_range(i, ctrl);
+            } else if !ctrl && !self.set.one_click {
+                self.pick_only(i);
             }
             let t = self.lay.tiles[i];
             self.target = self.target.min(t.top() - 50.0).max(t.bottom() + 20.0 - r.height());
         }
-        let on = if self.sel.is_empty() { self.cursor.filter(|c| *c < n).map(|c| vec![self.lib.path(self.list[c])]).unwrap_or_default() } else { self.selected() };
+        let on = if self.sel.is_empty() { self.cursor.filter(|c| *c < n && self.kb).map(|c| vec![self.lib.path(self.list[c])]).unwrap_or_default() } else { self.selected() };
         if on.is_empty() {
             return;
         }
         if k(Key::Enter) || k(Key::Space) {
-            let i = self.lib.find(&on[0]).and_then(|i| self.list.iter().position(|x| *x == i));
+            let i = self.cursor.filter(|c| *c < n && (self.kb || self.sel.contains(&self.lay_ids[*c]))).or_else(|| self.lib.find(&on[0]).and_then(|i| self.list.iter().position(|x| *x == i)));
             if let Some(i) = i {
                 let q = self.lay.tiles[i].translate(r.min.to_vec2() - vec2(0.0, self.scroll));
                 self.open_at(&ctx, i, Some(q));
@@ -2082,6 +2294,22 @@ impl App {
         ui.painter().circle(k, 8.0, th.accent, Stroke::new(2.0, Color32::WHITE));
         let r = row(ui, "Intensidad", "");
         slider(ui, &th, right(r, 240.0).shrink2(vec2(8.0, 0.0)), Id::unique("fuerza"), &mut self.set.chroma, 0.0, 1.5, 1.0);
+        head(ui, "Ventana");
+        let mut fix = self.set.open_size.is_some();
+        let txt = self.set.open_size.map_or("Ahora se abre como la dejaste al cerrar".into(), |s| format!("{:.0} × {:.0}", s[0], s[1]));
+        let r = row(ui, "Abrir siempre con el mismo tamaño", &txt);
+        if toggle(ui, &th, r, Id::unique("tamfijo"), &mut fix) {
+            self.set.open_size = fix.then_some(self.set.win);
+        }
+        if fix && self.set.open_size != Some(self.set.win) {
+            let (b, _) = tbtn(ui, &th, pos2(r.right() - 178.0, r.center().y - 15.0), 30.0, "tamya", ic::CHECK, "Usar el actual", Btn::default());
+            if b.clicked() {
+                self.set.open_size = Some(self.set.win);
+            }
+        }
+        head(ui, "Ratón");
+        let r = row(ui, "Abrir con un solo clic", "Se selecciona manteniendo el clic o con el círculo de la esquina. Apagado: como en el Explorador");
+        toggle(ui, &th, r, Id::unique("unclic"), &mut self.set.one_click);
         head(ui, "Biblioteca");
         let r = row(ui, "Ignorar imágenes pequeñas", "Oculta iconos y recortes por debajo de este peso");
         let q = right(r, 200.0);
@@ -2139,12 +2367,17 @@ impl App {
         head(ui, "Atajos");
         for (a, b) in [
             ("Clic · Intro", "Abrir"),
-            ("Ctrl/Mayús + clic, arrastrar", "Seleccionar varios"),
+            ("Mantener el clic, o el círculo", "Seleccionar"),
+            ("Ctrl/Mayús + clic", "Seleccionar varios"),
+            ("Arrastrar desde un hueco", "Recuadro de selección (Ctrl invierte lo que toca)"),
+            ("Arrastrar una foto o video", "Llevar a otra carpeta o programa (Ctrl copia, Mayús mueve)"),
+            ("Arrastrar con clic derecho", "Al soltar, Windows pregunta si mover o copiar"),
             ("Ctrl + rueda", "Tamaño de miniaturas · zoom del video"),
             ("M4 · M5 del ratón, Alt + ← →", "Atrás · adelante"),
             ("Ctrl + F", "Buscar"),
             ("L", "Favorito"),
             ("F · doble clic", "Pantalla completa"),
+            ("Clic fuera de la foto · Esc", "Volver un paso atrás"),
             ("Espacio", "Reproducir o pausar · presentación de fotos"),
             ("← →", "Foto anterior o siguiente · ±5 s en video (Mayús ±1, Ctrl ±60)"),
             ("Re Pág · Av Pág", "Archivo anterior o siguiente"),
@@ -2212,6 +2445,8 @@ impl App {
                 "tema" => self.set.theme = num as u8,
                 "modo" => self.set.layout = num as u8,
                 "baja" => self.target += num,
+                "discos" => b.chars().for_each(|c| *self.drive_counts.entry(c).or_default() += 64414),
+                "rueda" => self.inject.push(Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, num), phase: TouchPhase::Move, modifiers: Modifiers::NONE, source: eframe::egui::MouseWheelSource::Wheel }),
                 "info" => self.set.info = num > 0.0,
                 "abre" => self.open_at(ctx, num as usize, None),
                 "nombre" => {
@@ -2349,6 +2584,20 @@ impl App {
                     v.iter().take(22).for_each(|(d, n)| eprintln!("{n:7}  {d}"));
                 }
                 "edicion" => eprintln!("[{b}] {}", self.viewer.as_ref().and_then(|v| v.edit.as_ref()).map_or("sin editar".into(), |e| e.state())),
+                "pulsad" | "sueltad" => {
+                    let q: Vec<f32> = b.split(' ').filter_map(|x| x.parse().ok()).collect();
+                    let pos = pos2(q[0], q[1]);
+                    self.inject.push(Event::PointerMoved(pos));
+                    self.inject2 = vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed: a == "pulsad", modifiers: Modifiers::NONE }];
+                }
+                "elegidos" => eprintln!("[{b}] elegidos {}, menú {}, visor {:?}, completa {:?}", self.sel.len(), self.menu.is_some(), self.viewer.as_ref().map(|v| split_path(v.path()).1.to_string()), ctx.input(|i| i.viewport().fullscreen)),
+                "mods" => self.demo_mods = if b == "ctrl" { Modifiers::COMMAND | Modifiers::CTRL } else if b == "shift" { Modifiers::SHIFT } else { Modifiers::NONE },
+                "doble" => {
+                    let q: Vec<f32> = b.split(' ').filter_map(|x| x.parse().ok()).collect();
+                    let pos = pos2(q[0], q[1]);
+                    self.inject.push(Event::PointerMoved(pos));
+                    self.inject2 = [true, false, true, false].map(|pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }).into();
+                }
                 "pulsa" | "suelta" => {
                     let q: Vec<f32> = b.split(' ').filter_map(|x| x.parse().ok()).collect();
                     let pos = pos2(q[0], q[1]);
@@ -2364,12 +2613,24 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Grab {
+    n: usize,
+    button: PointerButton,
+    at: Pos2,
+    since: f64,
+    held: bool,
+}
+/// Segundos con el botón quieto para elegir.
+const HOLD: f64 = 0.35;
+
 impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         [0.0; 4]
     }
 
     fn raw_input_hook(&mut self, _: &Context, raw: &mut egui::RawInput) {
+        raw.events.append(&mut self.after);
         if self.demo.is_some() {
             // el ratón de verdad no debe cruzarse con el del guion
             raw.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::MouseWheel { .. } | Event::MouseMoved(_)));
@@ -2377,6 +2638,7 @@ impl eframe::App for App {
                 raw.events.push(self.inject2.remove(0));
             }
             raw.events.append(&mut self.inject);
+            raw.events.insert(0, Event::ModifiersChanged(self.demo_mods));
         }
         // Los laterales se atienden al pulsar y no llegan a la interfaz: así no cuentan como arrastre ni
         // dependen de que el ratón esté quieto
@@ -2392,6 +2654,15 @@ impl eframe::App for App {
             }
             _ => true,
         });
+    }
+
+    fn logic(&mut self, _: &Context, _: &mut eframe::Frame) {
+        // minimizada no hace falta tener nada a mano: la memoria vuelve a Windows
+        let small = self.hwnd.map_or(false, winutil::minimized);
+        if small && !self.small {
+            winutil::trim();
+        }
+        self.small = small;
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -2458,7 +2729,9 @@ impl eframe::App for App {
         }
         lap("filtro");
         let drop: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path().to_str().map(String::from)).collect());
-        if let Some(f) = drop.first() {
+        // lo que se suelta sobre la propia app tras sacarlo de ella no se abre
+        let own = self.carried.map_or(false, |t| t.elapsed().as_millis() < 1500);
+        if let Some(f) = drop.first().filter(|_| !own) {
             let sub = drop.len() == 1 && ["srt", "ass", "ssa", "vtt", "sub", "sup"].iter().any(|e| ext_of(f).eq_ignore_ascii_case(e));
             match (&self.player, sub && self.viewer.is_some()) {
                 (Some(p), true) => p.mpv.cmd_async(&["sub-add", f, "select"]),
@@ -2500,6 +2773,7 @@ impl eframe::App for App {
         self.menu_ui(ui, full);
         self.toast_ui(ui, full);
         self.frame_edges(ui, full);
+        self.carry_out(&ctx);
         if first {
             self.lay_key.2 = 8;
         }

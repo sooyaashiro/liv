@@ -49,6 +49,24 @@ pub fn drives() -> Vec<(String, u32)> {
         .collect()
 }
 
+static VOLS: Mutex<std::collections::BTreeMap<char, String>> = Mutex::new(std::collections::BTreeMap::new());
+/// Aprende el nombre de cada disco («Backup»). Fuera del hilo de la ventana: un disco dormido tarda en contestar.
+fn learn_names() {
+    for (r, _) in drives() {
+        let mut b = [0u16; 261];
+        let ok = unsafe { windows::Win32::Storage::FileSystem::GetVolumeInformationW(&windows::core::HSTRING::from(&r), Some(&mut b), None, None, None, None) };
+        let n = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]);
+        if ok.is_ok() && !n.trim().is_empty() {
+            VOLS.lock().unwrap().insert(r.chars().next().unwrap_or('?'), n.trim().into());
+        }
+    }
+}
+/// «Backup (E:)», o «Disco E:» si no tiene nombre.
+pub fn drive_name(c: char) -> String {
+    let c = c.to_ascii_uppercase();
+    VOLS.lock().unwrap().get(&c).map_or_else(|| format!("Disco {c}:"), |n| format!("{n} ({c}:)"))
+}
+
 pub fn skip_dir(name: &str) -> bool {
     let head = |p: &str| name.get(..p.len()).map_or(false, |h| h.eq_ignore_ascii_case(p));
     (name.starts_with('.') && !DOT_OK.iter().any(|s| s.eq_ignore_ascii_case(name))) || RES.iter().any(|r| head(r)) || SKIP.iter().any(|s| s.eq_ignore_ascii_case(name))
@@ -97,16 +115,19 @@ fn ft(t: u64) -> i64 {
 }
 
 pub fn make_item(name: &str, kind: Kind, md: &std::fs::Metadata) -> Item {
+    item_named(name.into(), kind, md)
+}
+fn item_named(name: Name, kind: Kind, md: &std::fs::Metadata) -> Item {
     let mtime = ft(md.last_write_time());
     let born = ft(md.creation_time());
     let base = if born > 0 { mtime.min(born) } else { mtime };
     Item {
         dir: 0,
-        name: name.into(),
+        name,
         kind,
         size: md.file_size(),
         mtime,
-        date: fecha_en_nombre(name).filter(|d| *d < mtime + 86400 * 2).unwrap_or(base),
+        date: fecha_en_nombre(&name).filter(|d| *d < mtime + 86400 * 2).unwrap_or(base),
         w: 0,
         h: 0,
         dur: 0.0,
@@ -123,7 +144,7 @@ struct Walk {
     doubt: Mutex<Vec<(String, String, u64)>>,
 }
 
-fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, known: &HashMap<u64, Item>, no: &HashSet<u64>) {
+fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, known: &Library, no: &HashSet<u64>) {
     loop {
         let dir = {
             let mut g = w.q.lock().unwrap();
@@ -176,7 +197,7 @@ fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, 
                             }
                             let ph = path_hash(&dir, name);
                             let key = media_key(ph, md.file_size(), ft(md.last_write_time()));
-                            if let Some(o) = known.get(&key) {
+                            if let Some(o) = same_file(known, ph, &md) {
                                 remember_kind(ph, o.kind);
                                 o.kind
                             } else {
@@ -190,7 +211,13 @@ fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, 
                     if md.file_size() == 0 || (k == Kind::Photo && md.file_size() < min_bytes(name, cfg.min_kb)) {
                         continue;
                     }
-                    items.push(make_item(name, k, &md));
+                    // lo ya conocido conserva su nombre guardado y lo que se averiguó de él
+                    let ph = path_hash(&dir, name);
+                    items.push(match known.by_hash(ph).map(|i| &known.items[i as usize]).filter(|o| *o.name == *name) {
+                        Some(o) if o.size == md.file_size() && o.mtime == ft(md.last_write_time()) => Item { kind: k, cloud: md.file_attributes() & 0x0040_0000 != 0, ..o.clone() },
+                        Some(o) => item_named(o.name, k, &md),
+                        None => make_item(name, k, &md),
+                    });
                 }
             }
         }
@@ -206,19 +233,18 @@ fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, 
     }
 }
 
-fn build(parts: &[(String, Vec<Item>)], old: &HashMap<u64, Item>) -> Library {
+fn same_file<'a>(l: &'a Library, h: u64, md: &std::fs::Metadata) -> Option<&'a Item> {
+    l.by_hash(h).map(|i| &l.items[i as usize]).filter(|o| o.size == md.file_size() && o.mtime == ft(md.last_write_time()))
+}
+
+fn build(parts: &[(String, Vec<Item>)]) -> Library {
     let mut l = Library::default();
+    l.dirs.reserve_exact(parts.len());
+    l.items.reserve_exact(parts.iter().map(|p| p.1.len()).sum());
     for (d, its) in parts {
-        let di = l.dirs.len() as u32;
+        let dir = l.dirs.len() as u32;
         l.dirs.push(d.as_str().into());
-        for it in its {
-            let mut it = it.clone();
-            it.dir = di;
-            if let Some(o) = old.get(&media_key(path_hash(d, &it.name), it.size, it.mtime)) {
-                (it.w, it.h, it.dur, it.date, it.probed) = (o.w, o.h, o.dur, o.date, o.probed);
-            }
-            l.items.push(it);
-        }
+        l.items.extend(its.iter().map(|i| Item { dir, ..i.clone() }));
     }
     l.reindex();
     l
@@ -240,16 +266,19 @@ impl Scanner {
     /// Explora todo. `old` aporta los metadatos ya conocidos; con biblioteca vacía va mostrando avances.
     pub fn start(&self, cfg: ScanCfg, old: &Library) {
         let ep = self.epoch.fetch_add(1, SeqCst) + 1;
-        let old = Library { items: old.items.clone(), dirs: old.dirs.clone(), ..Default::default() };
-        let first = old.items.is_empty();
+        let known = old.clone();
+        let first = known.items.is_empty();
         let (tx, wake, epoch) = (self.tx.clone(), self.wake.clone(), self.epoch.clone());
         let (running, found) = (self.running.clone(), self.found.clone());
         running.store(true, SeqCst);
         found.store(0, SeqCst);
+        let wk = wake.clone();
+        std::thread::spawn(move || {
+            learn_names();
+            wk();
+        });
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let known: HashMap<u64, Item> = (0..old.items.len() as u32).map(|i| (old.key(i), old.items[i as usize].clone())).collect();
-            drop(old);
             let no_file = data_dir().join("descartados.bin");
             let mut no: HashSet<u64> = std::fs::read(&no_file).map(|b| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()).unwrap_or_default();
             let stop = AtomicBool::new(false);
@@ -284,7 +313,7 @@ impl Scanner {
                     } else if first && last.elapsed() > wait {
                         walks.iter().for_each(|w| parts.append(&mut w.out.lock().unwrap()));
                         if !parts.is_empty() {
-                            let _ = tx.send(Msg::Library { lib: build(&parts, &known), done: false, secs: 0.0 });
+                            let _ = tx.send(Msg::Library { lib: build(&parts), done: false, secs: 0.0 });
                             wake();
                         }
                         last = Instant::now();
@@ -297,7 +326,9 @@ impl Scanner {
             }
             walks.iter().for_each(|w| parts.append(&mut w.out.lock().unwrap()));
             parts.sort_by(|a, b| a.0.cmp(&b.0));
-            let lib = build(&parts, &known);
+            drop(known);
+            let lib = build(&parts);
+            drop(parts);
             running.store(false, SeqCst);
             let jobs: Vec<(u64, String, String)> = lib
                 .items

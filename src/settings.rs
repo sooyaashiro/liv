@@ -47,6 +47,10 @@ pub struct Settings {
     pub slide_secs: f32,
     pub win: [f32; 2],
     pub maximized: bool,
+    /// tamaño con el que se abre siempre; sin él, vuelve como se cerró
+    pub open_size: Option<[f32; 2]>,
+    /// abrir con un clic en vez de con doble clic
+    pub one_click: bool,
 }
 
 impl Default for Settings {
@@ -64,7 +68,7 @@ impl Default for Settings {
             hidden: vec![],
             system: false,
             min_kb: 3,
-            ver: 2,
+            ver: 3,
             hue: 0.0,
             chroma: 1.0,
             glass: 0,
@@ -91,6 +95,8 @@ impl Default for Settings {
             slide_secs: 4.0,
             win: [1320.0, 820.0],
             maximized: false,
+            open_size: Some([1247.0, 752.0]),
+            one_click: true,
         }
     }
 }
@@ -107,6 +113,10 @@ impl Settings {
                 s.min_kb = 3;
             }
             s.ver = 2;
+        }
+        if s.ver < 3 {
+            s.one_click = true;
+            s.ver = 3;
         }
         s
     }
