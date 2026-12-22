@@ -105,6 +105,8 @@ pub struct Viewer {
     from: Option<Rect>,
     born: f64,
     pub closing: Option<f64>,
+    /// cuándo se pidió el cambio de video, para medirlo
+    asked: Option<std::time::Instant>,
     pub need_load: bool,
     pub tab: Option<u8>,
     pub copy_image: bool,
@@ -186,6 +188,7 @@ impl Viewer {
             reapply: false,
             fitpx: 1.0,
             edit: None,
+            asked: Some(std::time::Instant::now()),
         }
     }
     pub fn path(&self) -> &str {
@@ -243,6 +246,35 @@ impl Viewer {
 }
 
 /// ¿Lo abre el motor de video? (videos, audio y GIF animados)
+/// Deja en la memoria de Windows el principio y el final (ahí van los índices) de los videos vecinos,
+/// para que el siguiente no espere al disco. No toca los que sólo están en la nube.
+fn warm(paths: Vec<String>) {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::fs::MetadataExt;
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        const CLOUD: u32 = 0x1000 | 0x40000 | 0x400000;
+        let mut b = vec![0u8; 1 << 20];
+        for p in paths {
+            let Ok(m) = std::fs::metadata(&p) else { continue };
+            if m.file_attributes() & CLOUD != 0 {
+                continue;
+            }
+            let Ok(mut f) = std::fs::File::open(&p) else { continue };
+            for _ in 0..4 {
+                if f.read(&mut b).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            if m.len() > 5 << 20 && f.seek(SeekFrom::End(-(1 << 20))).is_ok() {
+                let _ = f.read(&mut b);
+            }
+        }
+    });
+}
+
 fn motor(p: &str) -> bool {
     let e = ext_of(p).to_ascii_lowercase();
     kind_of(p) != Some(Kind::Photo) || e == "gif" || e == "apng"
@@ -391,6 +423,7 @@ impl App {
         }
         v.idx = n as usize;
         v.need_load = true;
+        v.asked = Some(std::time::Instant::now());
         v.ended = false;
         v.seek = None;
         v.reset_photo();
@@ -828,14 +861,26 @@ impl App {
             ui.painter().text(c + vec2(0.0, 40.0), Align2::CENTER_CENTER, e, reg(12.5), th.sub);
             return;
         }
+        if ready {
+            if let Some(a) = v.asked.take() {
+                crate::model::anota(&format!("video listo en {} ms", a.elapsed().as_millis()));
+                let near = [v.idx + 1, v.idx.wrapping_sub(1)].iter().filter_map(|&i| v.paths.get(i)).filter(|p| motor(p)).cloned().collect();
+                warm(near);
+            }
+        }
+        if let Some(p) = self.player.as_ref().filter(|_| v.closing.is_none() || ready) {
+            p.paint(ui.painter(), full, ready && t >= 1.0);
+        }
         if ready && t >= 1.0 {
-            self.player.as_ref().unwrap().paint(ui.painter(), full);
         } else if sound {
             let c = full.center();
             ui.painter().circle_filled(c, 64.0, th.soft);
             ui.painter().text(c, Align2::CENTER_CENTER, ic::MUSIC, icon(50.0), th.accent);
         } else if v.closing.is_none() && now - v.born > 0.6 {
-            spinner(ui.painter(), full.center(), 17.0, th.accent, now);
+            // sólo si de verdad tarda: en un cambio rápido sería un parpadeo
+            if v.asked.map_or(true, |a| a.elapsed().as_millis() > 400) {
+                spinner(ui.painter(), full.center(), 17.0, th.accent, now);
+            }
             ctx.request_repaint();
         }
         let Some(p) = &self.player else { return };
@@ -873,6 +918,12 @@ impl App {
                 self.apply_file(v);
             } else if stage.drag_started_by(PointerButton::Primary) && !Self::fullscreen(&ctx) {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+        }
+        if let Some(p) = &mut self.player {
+            if !p.av1_soft && self.set.hwdec && p.loaded && p.s("video-format") == "av1" && p.s("hwdec-current") == "no" && p.f("time-pos").map_or(false, |t| t > 0.3) {
+                p.av1_soft = true;
+                p.mpv.set("hwdec-codecs", "h264,vc1,hevc,vp8,vp9,prores,prores_raw,ffv1,dpx");
             }
         }
         // fin del archivo

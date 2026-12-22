@@ -65,6 +65,7 @@ api! {
     set_property_string: fn(H, *const c_char, *const c_char) -> c_int;
     set_property_async: fn(H, u64, *const c_char, c_int, *mut c_void) -> c_int;
     get_property_string: fn(H, *const c_char) -> *mut c_char;
+    get_property_async: fn(H, u64, *const c_char, c_int) -> c_int;
     get_property: fn(H, *const c_char, c_int, *mut c_void) -> c_int;
     observe_property: fn(H, u64, *const c_char, c_int) -> c_int;
     command: fn(H, *const *const c_char) -> c_int;
@@ -177,7 +178,8 @@ impl Mpv {
             let e = &*(self.a.wait_event)(self.h, timeout);
             match e.id {
                 0 => None,
-                22 => {
+                3 if e.error < 0 || e.data.is_null() => Some(Ev::Other),
+                3 | 22 => {
                     let p = &*(e.data as *const EvProp);
                     let name = CStr::from_ptr(p.name).to_string_lossy().into_owned();
                     let v = if p.format == 1 && !p.data.is_null() {
@@ -185,7 +187,7 @@ impl Mpv {
                     } else {
                         None
                     };
-                    Some(Ev::Prop(name, v))
+                    if e.id == 3 { Some(Ev::Reply(e.userdata, name, v)) } else { Some(Ev::Prop(name, v)) }
                 }
                 7 => {
                     let p = &*(e.data as *const EvEnd);
@@ -206,6 +208,8 @@ impl Drop for Mpv {
 }
 
 pub enum Ev {
+    /// respuesta a una consulta: (número de carga, propiedad, valor)
+    Reply(u64, String, Option<String>),
     Prop(String, Option<String>),
     End { error: Option<String> },
     Loaded,
@@ -249,13 +253,17 @@ pub struct Player {
     egui: egui::Context,
     pub props: HashMap<String, String>,
     pub loaded: bool,
+    /// número de carga: descarta respuestas del archivo anterior
+    gen: u64,
+    /// la gráfica no sabe AV1: no volver a intentarlo en cada video (medio segundo perdido)
+    pub av1_soft: bool,
     pub error: Option<String>,
     pub mpv_device: String,
 }
 
 const OBSERVE: &[&str] = &[
     "time-pos", "duration", "pause", "eof-reached", "volume", "mute", "speed", "track-list", "chapter-list", "chapter",
-    "demuxer-cache-time", "hwdec-current", "video-params", "video-codec", "audio-codec", "audio-params", "container-fps",
+    "demuxer-cache-time", "hwdec-current", "video-params", "video-codec", "video-format", "audio-codec", "audio-params", "container-fps",
     "estimated-vf-fps", "video-bitrate", "audio-bitrate", "frame-drop-count", "decoder-frame-drop-count", "file-format",
     "aid", "sid", "secondary-sid", "vid", "ab-loop-a", "ab-loop-b", "loop-file", "paused-for-cache", "dwidth", "dheight",
     "audio-device-list", "core-idle", "seeking", "avsync", "path", "metadata", "current-gpu-context",
@@ -344,6 +352,8 @@ impl Player {
             egui,
             props: HashMap::new(),
             loaded: false,
+            gen: 0,
+            av1_soft: false,
             error: None,
             mpv_device: "auto".into(),
         })
@@ -363,6 +373,9 @@ impl Player {
                 Ev::Prop(k, None) => {
                     self.props.remove(&k);
                 }
+                Ev::Reply(g, k, Some(v)) if g == self.gen => {
+                    self.props.entry(k).or_insert(v);
+                }
                 Ev::Loaded => {
                     loaded = true;
                     self.loaded = true;
@@ -372,9 +385,8 @@ impl Player {
                     // mpv no repite un aviso si el valor coincide con el del archivo anterior
                     for k in PER_FILE {
                         if !self.props.contains_key(k) {
-                            if let Some(v) = self.mpv.get(k) {
-                                self.props.insert(k.into(), v);
-                            }
+                            // sin esperar la respuesta: mpv puede estar aguardando a que esta ventana dibuje
+                            unsafe { (self.mpv.a.get_property_async)(self.mpv.h, self.gen, c(k).as_ptr(), 1) };
                         }
                     }
                 }
@@ -406,6 +418,7 @@ impl Player {
     pub fn load(&mut self, path: &str, start: f64) {
         self.prepare();
         self.loaded = false;
+        self.gen += 1;
         self.error = None;
         for k in PER_FILE {
             self.props.remove(k);
@@ -425,7 +438,9 @@ impl Player {
     }
 
     /// Añade el video a la escena. Sólo vuelve a dibujar cuando hay cuadro nuevo o cambia el tamaño.
-    pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
+    /// Con `show` en falso atiende a mpv sin mostrar nada: hay que hacerlo mientras carga, porque
+    /// si nadie dibuja, mpv se queda esperando 200 ms en cada paso de la apertura.
+    pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, show: bool) {
         let (render, mpv, gp, flag, ectx) =
             (self.render.clone(), self.mpv.clone(), self.get_proc.clone(), self.frame_flag.clone(), self.egui.clone());
         let cb = egui_glow::CallbackFn::new(move |info, p| unsafe {
@@ -478,6 +493,10 @@ impl Player {
                 gl.disable(glow::FRAMEBUFFER_SRGB);
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_sampler(0, None);
+            }
+            if !show {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, p.intermediate_fbo());
+                return;
             }
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(f));
