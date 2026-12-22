@@ -1,6 +1,7 @@
 //! Visor a pantalla completa: fotos con zoom fluido y reproductor de video con todos los controles.
 use crate::app::{cover, mi, rgbc, spinner, Act, App, MenuItem};
 use crate::model::*;
+use crate::ocr::Reading;
 use crate::theme::{ic, Theme, *};
 use crate::{decode, thumbs, winutil};
 use eframe::egui::{self, emath::Rot2, epaint::RectShape, *};
@@ -96,6 +97,28 @@ impl Drop for Pics {
     }
 }
 
+// ---------------------------------------------------------------- zonas ocupadas de la franja de abajo
+
+fn tools_rect(r: Rect, fs: bool) -> Rect {
+    Rect::from_center_size(pos2(r.center().x, r.bottom() - 86.0 - if fs { 6.0 } else { 0.0 }), vec2(11.0 * 38.0 + 66.0, 42.0))
+}
+fn text_rect(r: Rect, fs: bool) -> Rect {
+    let q = tools_rect(r, fs);
+    Rect::from_center_size(q.center(), vec2((r.width() - 40.0).min(520.0), 42.0))
+}
+const MINI: f32 = 46.0;
+/// Lo que de verdad ocupan la barra y las miniaturas: pulsar en el resto de la franja sale del visor.
+fn low_bar(r: Rect, fs: bool, idx: usize, n: usize, reading: bool) -> [Rect; 2] {
+    let tools = if reading { text_rect(r, fs) } else { tools_rect(r, fs) }.expand(8.0);
+    let step = MINI + 5.0;
+    let half = (r.width() - 60.0).min(step * 13.0) / 2.0;
+    let left = (idx as f32 * step + MINI / 2.0 + 6.0).min(half);
+    let right = (n.saturating_sub(idx + 1) as f32 * step + MINI / 2.0 + 6.0).min(half);
+    let (x, y) = (r.center().x, r.bottom() - 34.0);
+    let strip = Rect::from_min_max(pos2(x - left, y - 30.0), pos2(x + right, r.bottom()));
+    [tools, if n > 1 { strip } else { Rect::NOTHING }]
+}
+
 // ---------------------------------------------------------------- estado
 
 pub struct Viewer {
@@ -147,6 +170,8 @@ pub struct Viewer {
     out: bool,
     out_at: f64,
     pub edit: Option<Box<crate::editor::Editor>>,
+    /// texto leído en la foto, mientras ese modo está abierto
+    pub reading: Option<Reading>,
 }
 
 impl Viewer {
@@ -192,6 +217,7 @@ impl Viewer {
             fitpx: 1.0,
             out: false,
             out_at: now,
+            reading: None,
             edit: None,
             asked: Some(std::time::Instant::now()),
         }
@@ -219,10 +245,17 @@ impl Viewer {
         self.reset_photo();
         true
     }
+    pub fn toggle_text(&mut self, ctx: &Context) {
+        if motor(self.path()) {
+            return;
+        }
+        self.slide = None;
+        self.reading = if self.reading.is_some() { None } else { Some(Reading::start(ctx, self.path(), self.rot.rem_euclid(4), self.flip)) };
+    }
     /// Prepara la vista para editar; devuelve cómo estaba volteada y girada.
     pub fn stop_for_edit(&mut self) -> (bool, i32) {
         let r = (self.flip, self.rot);
-        (self.slide, self.tab) = (None, None);
+        (self.slide, self.tab, self.reading) = (None, None, None);
         self.reset_photo();
         r
     }
@@ -280,7 +313,7 @@ fn warm(paths: Vec<String>) {
     });
 }
 
-fn motor(p: &str) -> bool {
+pub fn motor(p: &str) -> bool {
     let e = ext_of(p).to_ascii_lowercase();
     kind_of(p) != Some(Kind::Photo) || e == "gif" || e == "apng"
 }
@@ -474,7 +507,9 @@ impl App {
     /// Devuelve si empezó a cerrarse ahora.
     /// Un paso atrás: el panel, la pantalla completa, la miniventana y, por último, el visor.
     fn step_out(&mut self, ctx: &Context, v: &mut Viewer, now: f64) {
-        if v.tab.is_some() {
+        if v.reading.is_some() {
+            v.reading = None;
+        } else if v.tab.is_some() {
             v.tab = None;
         } else if Self::fullscreen(ctx) {
             Self::toggle_full(ctx);
@@ -636,6 +671,7 @@ impl App {
         let pw = 340.0 * ctx.animate_bool_with_time_and_easing(Id::unique("vis-panel"), v.tab.is_some(), 0.22, |t| ease_out(t));
         let free = Rect::from_min_max(full.min, pos2(full.right() - pw.round(), full.bottom()));
         if mot {
+            v.reading = None;
             self.stage_video(ui, &mut v, free, &path, mini, t, now, &stage, blocked);
         } else {
             self.stage_photo(ui, &mut v, full, free, &path, mini, t, now, &stage, fs, blocked);
@@ -735,6 +771,9 @@ impl App {
         let (rw, rh) = if v.rot.rem_euclid(2) == 1 { (ih, iw) } else { (iw, ih) };
         let fit = (area.width() / rw as f32).min(area.height() / rh as f32).min(1.0 / ppp * if rw.max(rh) < 200 { 3.0 } else { 1.0 });
         let zmax = (12.0 / (fit * ppp)).max(4.0);
+        let reading = v.reading.is_some();
+        // al leer texto, arrastrar sobre una palabra selecciona; lejos de ellas sigue moviendo la foto ampliada
+        let on_text = v.reading.as_ref().map_or(false, |r| r.drag);
         // entrada
         if !blocked && v.closing.is_none() {
             let (d, _) = wheel(ui);
@@ -744,21 +783,14 @@ impl App {
                 v.pan = p - (p - v.pan) * (z / v.z);
                 v.z = z;
             }
-            if stage.double_clicked() && !v.out && now - v.out_at > 0.6 {
+            if stage.double_clicked() && !v.out && now - v.out_at > 0.6 && !reading {
                 Self::toggle_full(&ctx);
-            } else if stage.dragged_by(PointerButton::Primary) && v.z > 1.0 {
+            } else if stage.dragged_by(PointerButton::Primary) && v.z > 1.0 && !on_text {
                 v.pan += stage.drag_delta();
                 v.pans = v.pan;
                 ctx.set_cursor_icon(CursorIcon::Grabbing);
-            } else if stage.drag_stopped() && v.z <= 1.0 {
-                // deslizar para cambiar de foto
-                let d = stage.total_drag_delta().unwrap_or_default();
-                if d.x.abs() > 70.0 && d.x.abs() > d.y.abs() {
-                    self.step(v, if d.x < 0.0 { 1 } else { -1 }, now);
-                    return;
-                }
             }
-            if v.z > 1.0 && stage.hovered() && !stage.dragged() {
+            if v.z > 1.0 && !on_text && stage.hovered() && !stage.dragged() {
                 ctx.set_cursor_icon(CursorIcon::Grab);
             }
         }
@@ -802,9 +834,16 @@ impl App {
         if !blocked && v.closing.is_none() {
             let side = if v.rot.rem_euclid(2) == 1 { vec2(half.y, half.x) } else { half };
             let photo = Rect::from_center_size(c, side * 2.0).expand(4.0);
+            let low = low_bar(free, fs, v.idx, v.paths.len(), reading);
+            // arrastrar la foto se la lleva a otro programa; ampliada, la mueve dentro de la ventana
+            let from = ui.input(|i| i.pointer.press_origin());
+            if stage.drag_started_by(PointerButton::Primary) && v.z <= 1.0 && t >= 1.0 && !reading && from.map_or(false, |p| photo.contains(p) && !low.iter().any(|r| r.contains(p))) {
+                self.carry = Some((vec![path.to_string()], v.keys[path], 1, PointerButton::Primary));
+            }
             let far = |p: Pos2| {
                 let arrow = (p.y - full.center().y).abs() < 50.0 && (p.x < free.left() + 84.0 || p.x > free.right() - 84.0);
-                !photo.contains(p) && !arrow && p.x < free.right() && p.y > free.top() + 54.0 && p.y < free.bottom() - 96.0
+                let taken = low.iter().any(|r| r.contains(p));
+                !photo.contains(p) && !arrow && !taken && p.x < free.right() && p.y > free.top() + 54.0
             };
             if ui.input(|i| i.pointer.button_pressed(PointerButton::Primary)) {
                 v.out = t >= 1.0 && now - v.out_at > 0.45 && stage.contains_pointer() && ui.input(|i| i.pointer.press_origin()).map_or(false, far);
@@ -817,6 +856,7 @@ impl App {
         if t > 0.99 && !fs && v.rot.rem_euclid(4) == 0 {
             shadow(ui.painter(), Rect::from_center_size(c, half * 2.0).intersect(full), 2, 34, Color32::from_black_alpha(90));
         }
+        let mut seen = Shape::Noop;
         if let Some(x) = &tex {
             let rot = Rot2::from_angle(ang);
             let mut m = Mesh::with_texture(x.id());
@@ -826,7 +866,12 @@ impl App {
             }
             m.add_triangle(0, 1, 2);
             m.add_triangle(0, 2, 3);
-            ui.painter().with_clip_rect(full).add(Shape::mesh(m));
+            seen = Shape::mesh(m);
+            ui.painter().with_clip_rect(full).add(seen.clone());
+        }
+        if t >= 1.0 && v.closing.is_none() {
+            let side = if v.rot.rem_euclid(2) == 1 { vec2(half.y, half.x) } else { half };
+            self.stage_text(ui, v, Rect::from_center_size(c, side * 2.0), path, stage, blocked, seen);
         }
         v.fitpx = fit * ppp;
         if std::mem::take(&mut v.copy_image) {
@@ -951,8 +996,11 @@ impl App {
                 v.vpan += stage.drag_delta() / (full.size() * 2f32.powf(v.vz));
                 v.vpan = v.vpan.clamp(vec2(-0.5, -0.5), vec2(0.5, 0.5));
                 self.apply_file(v);
-            } else if stage.drag_started_by(PointerButton::Primary) && !Self::fullscreen(&ctx) {
+            } else if stage.drag_started_by(PointerButton::Primary) && self.pip.is_some() {
+                // la ventanita flotante no tiene barra: se mueve desde el propio video
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            } else if stage.drag_started_by(PointerButton::Primary) {
+                self.carry = Some((vec![path.to_string()], v.keys[path], 1, PointerButton::Primary));
             }
         }
         if let Some(p) = &mut self.player {
@@ -1102,7 +1150,7 @@ impl App {
         }
         // tira de miniaturas
         let y = r.bottom() - 34.0;
-        let s = 46.0;
+        let s = MINI;
         let step = s + 5.0;
         let cx = ctx.animate_value_with_time(Id::unique("tira"), v.idx as f32, 0.18);
         let strip = Rect::from_center_size(pos2(r.center().x, y), vec2((r.width() - 60.0).min(step * 13.0), s + 14.0));
@@ -1139,9 +1187,10 @@ impl App {
         }
         // barra de herramientas
         let pct = format!("{:.0} %", v.fitpx * v.z * 100.0);
-        let n = 10.0;
-        let tw = n * 38.0 + 66.0;
-        let q = Rect::from_center_size(pos2(r.center().x, r.bottom() - 86.0 - if fs { 6.0 } else { 0.0 }), vec2(tw, 42.0));
+        let q = tools_rect(r, fs);
+        if v.reading.is_some() {
+            return self.text_bar(ui, v, r, th, fs);
+        }
         let hov = ui.ctx().animate_bool_with_time(Id::unique("herr"), ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| p.y > r.bottom() - 190.0) || fs, 0.18);
         if hov > 0.02 {
             let mut u = ui.new_child(UiBuilder::new().id_salt("herr").max_rect(q));
@@ -1162,6 +1211,9 @@ impl App {
             };
             if ibtn(&mut u, th, nb(38.0), "ed", ic::EDIT, "Editar (E)", o).clicked() {
                 self.start_edit(&ctx, v);
+            }
+            if ibtn(&mut u, th, nb(38.0), "tx", ic::TEXT, "Examinar texto (T)", o).clicked() {
+                v.toggle_text(&ctx);
             }
             if ibtn(&mut u, th, nb(38.0), "zm", ic::ZOOM_OUT, "Alejar (−)", o).clicked() {
                 zoom(v, 1.0 / 1.4);
@@ -1201,6 +1253,128 @@ impl App {
             if ibtn(&mut u, th, nb(38.0), "fs", if fs { ic::UNFULL } else { ic::FULL }, "Pantalla completa (F)", o).clicked() {
                 Self::toggle_full(&ctx);
             }
+        }
+    }
+
+    /// Marca las palabras leídas sobre la foto y deja seleccionarlas con el ratón.
+    fn stage_text(&mut self, ui: &Ui, v: &mut Viewer, photo: Rect, path: &str, stage: &Response, blocked: bool, seen: Shape) {
+        let ctx = ui.ctx().clone();
+        let (rot, flip) = (v.rot.rem_euclid(4), v.flip);
+        let Some(r) = &mut v.reading else { return };
+        if r.key.0 != path {
+            v.reading = None;
+            return;
+        }
+        if (r.key.1, r.key.2) != (rot, flip) {
+            *r = Reading::start(&ctx, path, rot, flip); // girada se lee de nuevo: las letras cambian de sitio
+        }
+        if r.got.is_none() {
+            r.got = r.rx.try_recv().ok();
+        }
+        let Some(Ok(t)) = &r.got else { return };
+        let to = |q: &Rect| Rect::from_min_max(photo.min + q.min.to_vec2() * photo.size(), photo.min + q.max.to_vec2() * photo.size()).expand(2.0);
+        let near = |p: Pos2| t.near(((p - photo.min) / photo.size()).to_pos2(), photo.width() / photo.height());
+        let on = |p: Pos2| near(p).filter(|i| to(&t.words[*i].r).expand(6.0).contains(p));
+        if !blocked {
+            let (down, up, from, at) = ui.input(|i| (i.pointer.button_pressed(PointerButton::Primary), !i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos()));
+            if down && stage.contains_pointer() {
+                let w = from.and_then(on);
+                r.drag = w.is_some();
+                r.sel = w.map(|w| (w, w));
+            }
+            if r.drag {
+                if let (Some((a, _)), Some(w)) = (r.sel, at.and_then(near)) {
+                    r.sel = Some((a, w));
+                }
+                r.drag = !up;
+            }
+            if r.drag || (stage.hovered() && at.and_then(on).is_some()) {
+                ctx.set_cursor_icon(CursorIcon::Text);
+            }
+        }
+        let p = ui.painter().with_clip_rect(ui.clip_rect());
+        p.rect_filled(photo, 0.0, Color32::from_black_alpha(80));
+        let ac = self.th.accent;
+        let (a, b) = r.sel.map_or((1, 0), |(a, b)| (a.min(b), a.max(b)));
+        // cada renglón como una sola franja, no palabra por palabra
+        let mut rows: Vec<(usize, bool, Rect)> = vec![];
+        for (i, w) in t.words.iter().enumerate() {
+            let (q, s) = (to(&w.r), (a..=b).contains(&i));
+            match rows.last_mut() {
+                Some(l) if l.0 == w.line && l.1 == s => l.2 = l.2.union(q),
+                _ => rows.push((w.line, s, q)),
+            }
+        }
+        for (_, s, q) in rows {
+            // el renglón se ve tal cual; sólo se oscurece lo que no es texto
+            p.with_clip_rect(q.intersect(photo).intersect(ui.clip_rect())).add(seen.clone());
+            if s {
+                p.rect(q, 2.0, ac.gamma_multiply(0.38), Stroke::new(1.0, ac), StrokeKind::Middle);
+            }
+        }
+    }
+
+    fn copy_read(&mut self, ctx: &Context, v: &Viewer) {
+        let Some(r) = &v.reading else { return };
+        let Some(Ok(t)) = &r.got else { return };
+        let part = r.picked();
+        let msg = if part.is_some() { "Selección copiada" } else { "Texto copiado" };
+        let s = part.unwrap_or_else(|| t.all());
+        if !s.is_empty() {
+            ctx.copy_text(s.replace('\n', "\r\n"));
+            self.toast(ctx, msg, ic::COPY);
+        }
+    }
+
+    /// Barra que ocupa el lugar de las herramientas mientras se examina el texto.
+    fn text_bar(&mut self, ui: &mut Ui, v: &mut Viewer, r: Rect, th: &Theme, fs: bool) {
+        let ctx = ui.ctx().clone();
+        let Some(rd) = &v.reading else { return };
+        let (msg, some) = match &rd.got {
+            None => ("Leyendo el texto…".to_string(), false),
+            Some(Err(e)) => (format!("No se pudo leer: {e}"), false),
+            Some(Ok(t)) if t.words.is_empty() => ("No se encontró texto en esta foto".to_string(), false),
+            Some(Ok(t)) => (rd.picked().map_or_else(|| format!("{} palabras · arrastra para elegir", miles(t.words.len())), |s| s.replace('\n', " ")), true),
+        };
+        let q = text_rect(r, fs);
+        shadow(ui.painter(), q, 21, 22, th.shadow);
+        ui.painter().rect(q, 21.0, th.pop, Stroke::new(1.0, th.line), StrokeKind::Outside);
+        ui.interact(q, Id::unique("tx-fondo"), Sense::click_and_drag());
+        let y = q.center().y;
+        let mut x = q.left() + 22.0;
+        if rd.got.is_none() {
+            spinner(ui.painter(), pos2(x + 2.0, y), 8.0, th.accent, ui.input(|i| i.time));
+            ctx.request_repaint();
+        } else {
+            ui.painter().text(pos2(x + 2.0, y), Align2::CENTER_CENTER, ic::TEXT, icon(15.0), th.accent);
+        }
+        x += 20.0;
+        let picked = rd.sel.is_some();
+        let mut right = q.right() - 24.0;
+        let b = |x: f32| Rect::from_center_size(pos2(x, y), vec2(34.0, 32.0));
+        let close = ibtn(ui, th, b(right), "tx-x", ic::CLOSE, "Dejar de examinar (T o Esc)", Btn { size: 10.0, ..Default::default() }).clicked();
+        right -= 38.0;
+        let lang = match &rd.got {
+            Some(Ok(t)) => format!("Leído en {}. Clic para añadir otros idiomas en Windows", t.lang),
+            _ => "Idiomas de lectura de Windows".into(),
+        };
+        if ibtn(ui, th, b(right), "tx-i", ic::GLOBE, &lang, Btn { size: 15.0, ..Default::default() }).clicked() {
+            winutil::settings_page("regionlanguage");
+        }
+        right -= 22.0;
+        let mut copy = false;
+        if some {
+            let s = if picked { "Copiar selección" } else { "Copiar todo" };
+            let w = ui.painter().layout_no_wrap(s.into(), semi(12.5), th.text).size().x + 46.0;
+            right -= w;
+            copy = tbtn(ui, th, pos2(right, y - 15.0), 30.0, "tx-c", ic::COPY, s, Btn { fill: true, ..Default::default() }).0.clicked();
+        }
+        label(ui.painter(), pos2(x, y), &msg, reg(13.0), th.text, (right - x - 12.0).max(20.0));
+        if copy {
+            self.copy_read(&ctx, v);
+        }
+        if close {
+            v.reading = None;
         }
     }
 
@@ -1793,9 +1967,15 @@ impl App {
             v.tab = if v.tab == Some(4) { None } else { Some(4) };
         }
         if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) {
+            if v.reading.is_some() {
+                return self.copy_read(&ctx, v);
+            }
             self.act(&ctx, if m.shift { Act::CopyPath } else { Act::Copy }, vec![path.into()]);
         }
         if !mot {
+            if k(Key::T) {
+                v.toggle_text(&ctx);
+            }
             if k(Key::E) {
                 return self.start_edit(&ctx, v);
             }

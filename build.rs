@@ -8,11 +8,11 @@ fn main() {
     let rc = format!(
         r#"1 ICON "{ico}"
 1 24 BEGIN "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0""><application xmlns=""urn:schemas-microsoft-com:asm.v3""><windowsSettings><longPathAware xmlns=""http://schemas.microsoft.com/SMI/2016/WindowsSettings"">true</longPathAware><activeCodePage xmlns=""http://schemas.microsoft.com/SMI/2019/WindowsSettings"">UTF-8</activeCodePage></windowsSettings></application></assembly>" END
-1 VERSIONINFO FILEVERSION 0,1,2,0 PRODUCTVERSION 0,1,2,0
+1 VERSIONINFO FILEVERSION 0,1,3,0 PRODUCTVERSION 0,1,3,0
 BEGIN BLOCK "StringFileInfo" BEGIN BLOCK "040a04b0" BEGIN
 VALUE "FileDescription", "Liv"
 VALUE "ProductName", "Liv"
-VALUE "FileVersion", "0.1.2"
+VALUE "FileVersion", "0.1.3"
 END END BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x40a, 1200 END END
 "#
     );

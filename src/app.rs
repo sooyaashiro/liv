@@ -59,6 +59,8 @@ pub enum Act {
     Speed(f32),
     Slide(f32),
     CopyFrame,
+    /// Examinar el texto de la foto
+    Text,
     Edit,
 }
 
@@ -156,7 +158,7 @@ pub struct App {
     /// el recuadro del cursor sólo se ve al moverse con el teclado
     kb: bool,
     /// archivos que se están llevando fuera de la app; se espera un cuadro para que se vea la selección
-    carry: Option<(Vec<String>, u64, u8, PointerButton)>,
+    pub carry: Option<(Vec<String>, u64, u8, PointerButton)>,
     carried: Option<Instant>,
     after: Vec<Event>,
     hover: Option<(usize, f64)>,
@@ -808,7 +810,7 @@ impl App {
                     self.open_at(ctx, i, None);
                 }
             }
-            Act::Edit => {
+            Act::Edit | Act::Text => {
                 if self.viewer.is_none() {
                     match on.first().and_then(|p| self.lib.find(p)).and_then(|i| self.list.iter().position(|x| *x == i)) {
                         Some(i) => self.open_at(ctx, i, None),
@@ -816,7 +818,11 @@ impl App {
                     }
                 }
                 if let Some(mut v) = self.viewer.take() {
-                    self.start_edit(ctx, &mut v);
+                    if matches!(a, Act::Text) {
+                        v.toggle_text(ctx);
+                    } else {
+                        self.start_edit(ctx, &mut v);
+                    }
                     self.viewer = Some(v);
                 }
             }
@@ -1748,7 +1754,12 @@ impl App {
         if self.demo.is_some() {
             eprintln!("arrastre {button:?}: {}", paths.iter().map(|p| split_path(p).1).collect::<Vec<_>>().join(", "));
         } else {
-            winutil::drag_files(self.hwnd, &paths, self.thumbs.image(key));
+            // desde el visor siempre se copia: lo que se está mirando no debe desaparecer
+            let view = self.viewer.is_some();
+            let video = self.player.as_ref().filter(|p| view && p.loaded && !p.b("pause"));
+            video.map(|p| p.mpv.set("pause", "yes"));
+            crate::drag::files(self.hwnd, &paths, self.thumbs.image(key), button == PointerButton::Secondary, view);
+            video.map(|p| p.mpv.set("pause", "no"));
             self.carried = Some(Instant::now());
         }
         // Windows se quedó con el «soltar» del botón: hay que contárselo a la interfaz
@@ -1850,6 +1861,9 @@ impl App {
         }
         if one && crate::viewer::editable(&on[0]) {
             v.push(mi(ic::EDIT, "Editar", "E", Act::Edit));
+        }
+        if one && !crate::viewer::motor(&on[0]) {
+            v.push(mi(ic::TEXT, "Examinar texto", "T", Act::Text));
         }
         v.push(mi(if fav { ic::HEART_FILL } else { ic::HEART }, if fav { "Quitar de favoritos" } else { "Añadir a favoritos" }, "L", Act::Fav));
         v.push(sep());
@@ -2389,6 +2403,8 @@ impl App {
             ("V · B", "Cambiar subtítulo · pista de audio"),
             ("R · H", "Girar · voltear"),
             ("E", "Editar la foto"),
+            ("T", "Examinar el texto de la foto"),
+            ("Arrastrar", "Llevar la foto o el video a otro programa"),
             ("I", "Detalles"),
         ] {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
@@ -2528,6 +2544,7 @@ impl App {
                         eprintln!("tecla desconocida: {n}");
                     }
                 }
+                "escribe" => self.inject.push(Event::Text(b.into())),
                 "raton" | "clic" | "clicd" | "m4" | "m5" => {
                     let q: Vec<f32> = b.split(' ').filter_map(|x| x.parse().ok()).collect();
                     let pos = pos2(q[0], q[1]);

@@ -249,6 +249,13 @@ pub mod ic {
     pub const COMPARE: &str = "\u{E890}";
     pub const WAND: &str = "\u{E945}";
     pub const ROT_L: &str = "\u{E777}";
+    pub const TEXT: &str = "\u{E8D2}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const ERASER: &str = "\u{E75C}";
+    pub const CROP: &str = "\u{E7A8}";
+    pub const ADJUST: &str = "\u{E9E9}";
+    pub const DRAW: &str = "\u{EE56}";
+    pub const PHOTO: &str = "\u{E91B}";
     pub const WALL: &str = "\u{E7B5}";
 }
 

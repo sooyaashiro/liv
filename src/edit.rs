@@ -1,5 +1,6 @@
 //! Motor de edición de fotos: recorte, giro, luz, color y filtros. La vista previa y el guardado usan el mismo cálculo.
 use crate::model::{civil, ext_of, split_path};
+use crate::marks::{self, Mark};
 use crate::{decode, probe, winutil};
 use eframe::egui::{Color32, ColorImage, Context};
 use std::path::Path;
@@ -64,7 +65,7 @@ pub const FILTERS: [Filter; 12] = [
 ];
 
 /// Transformación afín: x' = a·x + b·y + c ; y' = d·x + e·y + f
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Aff(pub [f32; 6]);
 impl Aff {
     #[inline]
@@ -206,7 +207,7 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1)).clamp(1, 12)
 }
 /// Reparte las filas de `out` entre hilos.
-fn rows<S: Sync + ?Sized, T: Send>(src: &S, out: &mut [T], w: usize, f: impl Fn(&S, usize, &mut [T]) + Sync) {
+pub fn rows<S: Sync + ?Sized, T: Send>(src: &S, out: &mut [T], w: usize, f: impl Fn(&S, usize, &mut [T]) + Sync) {
     let h = out.len() / w.max(1);
     let step = h.div_ceil(threads()).max(1);
     std::thread::scope(|s| {
@@ -403,7 +404,7 @@ fn cubic(t: f32) -> [f32; 4] {
     [-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3]
 }
 /// Muestra bicúbica (premultiplicada, así los bordes transparentes no se ensucian).
-fn sample(px: &[Color32], w: usize, h: usize, x: f32, y: f32) -> Color32 {
+pub fn sample(px: &[Color32], w: usize, h: usize, x: f32, y: f32) -> Color32 {
     let (x, y) = (x - 0.5, y - 0.5);
     let (x0, y0) = (x.floor(), y.floor());
     let (kx, ky) = (cubic(x - x0), cubic(y - y0));
@@ -443,6 +444,23 @@ pub fn render(s: &Src, p: &Params) -> ColorImage {
         }
     });
     ColorImage::new([ow as usize, oh as usize], out)
+}
+
+/// Resultado con las anotaciones encima. Los trazos están en píxeles de una foto de medidas `full`.
+pub fn finish(s: &Src, p: &Params, marks: &[Mark], full: (u32, u32)) -> ColorImage {
+    let out = render(s, p);
+    if marks.is_empty() {
+        return out;
+    }
+    let (w, h) = s.size();
+    let [ow, oh] = out.resolution();
+    let (x0, y0, ..) = p.crop_px(w as u32, h as u32);
+    let g = p.to_src(w as f32, h as f32).inv();
+    let size = Aff([w as f32 / full.0 as f32, 0.0, 0.0, 0.0, h as f32 / full.1 as f32, 0.0]);
+    let view = marks::mul(&Aff([1.0, 0.0, -(x0 as f32), 0.0, 1.0, -(y0 as f32)]), &marks::mul(&g, &size));
+    let mut px = out.pixels().to_vec();
+    marks::draw(marks, &mut px, ow, oh, &view);
+    ColorImage::new([ow, oh], px)
 }
 
 // ---------------------------------------------------------------- vista previa en segundo plano
@@ -556,9 +574,9 @@ fn write(path: &str, to: &Path, img: &ColorImage, png: bool) -> Result<(), Strin
 }
 
 /// Guarda el resultado y devuelve la ruta. `replace`: el original va antes a la papelera.
-pub fn save(path: &str, p: &Params, replace: bool) -> Result<String, String> {
+pub fn save(path: &str, p: &Params, marks: &[Mark], full: (u32, u32), replace: bool) -> Result<String, String> {
     let pic = decode::decode(Path::new(path), if ext_of(path).eq_ignore_ascii_case("svg") { 4096 } else { 60_000 }).ok_or("no se pudo leer la foto")?;
-    let out = render(&Src::new(pic.img), p);
+    let out = finish(&Src::new(pic.img), p, marks, full);
     let (dir, name) = split_path(path);
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     let png = ext.eq_ignore_ascii_case("png") || (!rewritable(path) && out.pixels().iter().any(|c| c.a() < 255));
@@ -746,12 +764,12 @@ mod tests {
         let a = probe::read_exif(Path::new(&f)).unwrap();
         assert_eq!((a.orientation, a.date), (6, Some(1_600_000_000)));
         let p = Params { crop: [0.0, 0.0, 1.0, 0.5], ..Default::default() };
-        let r = save(&f, &p, false).unwrap();
+        let r = save(&f, &p, &[], (1, 1), false).unwrap();
         assert!(r.ends_with("IMG (editada).jpg"));
         let b = probe::read_exif(Path::new(&r)).unwrap();
         assert_eq!((b.orientation, b.date), (1, Some(1_600_000_000)));
         assert_eq!(imagesize::size(&r).map(|s| (s.width, s.height)).unwrap(), (40, 32));
-        assert!(save(&f, &p, false).unwrap().ends_with("IMG (editada 2).jpg"));
+        assert!(save(&f, &p, &[], (1, 1), false).unwrap().ends_with("IMG (editada 2).jpg"));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "no deben quedar temporales");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -768,7 +786,37 @@ mod tests {
         (0..10).for_each(|_| { preview(&s, &p); });
         eprintln!("cada cambio {:.1} ms", t.elapsed().as_secs_f32() * 1e2);
         let t = std::time::Instant::now();
-        let o = save(&f, &p, false).unwrap();
+        let o = save(&f, &p, &[], (1, 1), false).unwrap();
         eprintln!("guardar {:.1} s, {} KB", t.elapsed().as_secs_f32(), std::fs::metadata(o).unwrap().len() / 1024);
+    }
+
+    /// Un trazo hecho sobre la foto girada y recortada cae en el mismo punto al guardar, aunque la foto se lea a otro tamaño.
+    #[test]
+    fn anotaciones_en_su_sitio() {
+        use crate::marks::Kind;
+        let full = (800u32, 500u32);
+        let base = Params { flip: true, rot: 1, ang: 7.0, crop: [0.1, 0.2, 0.9, 0.8], ..Default::default() };
+        let g = base.to_src(800.0, 500.0);
+        // en el cuadro girado (500 × 800)
+        let m = Mark { kind: Kind::Oval, pts: vec![[190.0, 290.0, 1.0], [210.0, 310.0, 1.0]], col: Color32::from_rgb(255, 0, 0), op: 1.0, w: 2.0, fill: true, text: String::new(), to_src: g };
+        for (p, k) in [(base, 1.0f32), (base, 0.5), (Params { rot: 3, flip: false, ang: 0.0, crop: [0.0, 0.0, 1.0, 1.0], ..base }, 1.0)] {
+            let (w, h) = ((800.0 * k) as usize, (500.0 * k) as usize);
+            let s = Src::new(ColorImage::new([w, h], vec![Color32::WHITE; w * h]));
+            let o = finish(&s, &p, &[m.clone()], full);
+            let [ow, oh] = o.resolution();
+            let (mut c, mut n) = ((0.0, 0.0), 0.0);
+            for (i, x) in o.pixels().iter().enumerate() {
+                if x.g() < 128 {
+                    c = (c.0 + (i % ow) as f32 + 0.5, c.1 + (i / ow) as f32 + 0.5);
+                    n += 1.0;
+                }
+            }
+            assert!(n > 50.0 * k * k, "sin trazo");
+            let (sx, sy) = g.at(200.0, 300.0);
+            let (fx, fy) = p.to_src(800.0, 500.0).inv().at(sx, sy);
+            let (fw, fh) = p.frame(800.0, 500.0);
+            let want = ((fx - p.crop[0] * fw) * k, (fy - p.crop[1] * fh) * k);
+            assert!((c.0 / n - want.0).abs() < 1.2 && (c.1 / n - want.1).abs() < 1.2, "{:?} {want:?} {ow}x{oh}", (c.0 / n, c.1 / n));
+        }
     }
 }

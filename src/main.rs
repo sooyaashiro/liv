@@ -2,11 +2,14 @@
 //! Liv: galería de fotos y videos de toda la PC con reproductor propio sobre libmpv.
 mod app;
 mod decode;
+mod drag;
 mod edit;
 mod editor;
 mod layout;
+mod marks;
 mod model;
 mod mpv;
+mod ocr;
 mod preview;
 mod probe;
 mod scan;

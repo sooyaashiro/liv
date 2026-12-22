@@ -119,65 +119,8 @@ pub fn copy_files(paths: &[String]) -> bool {
     }
 }
 
-/// Imagen que acompaña al puntero: la miniatura con esquinas redondeadas y, si son varios, cuántos.
-unsafe fn drag_bitmap(img: &eframe::egui::ColorImage, n: usize) -> Option<(windows::Win32::Graphics::Gdi::HBITMAP, i32, i32)> {
-    use windows::Win32::Graphics::Gdi::*;
-    let [iw, ih] = img.resolution();
-    if iw == 0 || ih == 0 {
-        return None;
-    }
-    let k = (132.0 / iw.max(ih) as f32).min(1.0);
-    let (w, h) = (((iw as f32 * k) as i32).max(24), ((ih as f32 * k) as i32).max(24));
-    let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-    let mut bits = std::ptr::null_mut();
-    let bmp = unsafe { CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
-    if bits.is_null() {
-        return None;
-    }
-    let out = unsafe { std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize) };
-    let px = img.pixels();
-    // etiqueta con el número, en cifras de 3×5 puntos
-    const DIG: [u16; 10] = [0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF];
-    let txt: Vec<usize> = if n > 1 { n.min(9999).to_string().bytes().map(|b| (b - b'0') as usize).collect() } else { vec![] };
-    let bw = txt.len() as i32 * 8 + 8;
-    let bx = w - bw - 5;
-    for y in 0..h {
-        for x in 0..w {
-            // promedio del bloque de origen que cae en este punto
-            let (x0, x1) = ((x as usize * iw) / w as usize, (((x as usize + 1) * iw) / w as usize).min(iw));
-            let (y0, y1) = ((y as usize * ih) / h as usize, (((y as usize + 1) * ih) / h as usize).min(ih));
-            let (mut c, mut m) = ([0u32; 3], 0);
-            for yy in y0..y1.max(y0 + 1) {
-                for xx in x0..x1.max(x0 + 1) {
-                    let p = px[yy * iw + xx];
-                    c = [c[0] + p.r() as u32, c[1] + p.g() as u32, c[2] + p.b() as u32];
-                    m += 1;
-                }
-            }
-            c = c.map(|v| v / m);
-            let (dx, dy) = ((9 - x).max(x - (w - 10)).max(0) as f32, (9 - y).max(y - (h - 10)).max(0) as f32);
-            let mut a = (9.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) * 0.9;
-            let (tx, ty) = (x - bx, y - 5);
-            if n > 1 && (0..bw).contains(&tx) && (0..18).contains(&ty) {
-                (c, a) = ([0x7c, 0x5c, 0xe0], 1.0);
-                let (gx, gy) = (tx - 5, ty - 4);
-                if gx >= 0 && (0..10).contains(&gy) && gx % 8 < 6 {
-                    if let Some(d) = txt.get((gx / 8) as usize) {
-                        if DIG[*d] >> (14 - (gy / 2 * 3 + gx % 8 / 2)) & 1 == 1 {
-                            c = [255; 3];
-                        }
-                    }
-                }
-            }
-            let q = |v: u32| (v as f32 * a) as u32;
-            out[(y * w + x) as usize] = ((a * 255.0) as u32) << 24 | q(c[0]) << 16 | q(c[1]) << 8 | q(c[2]);
-        }
-    }
-    Some((bmp, w, h))
-}
-
 /// Objeto de datos del propio Explorador para esos archivos, aunque estén en carpetas distintas.
-fn data_object(paths: &[String]) -> Option<IDataObject> {
+pub fn data_object(paths: &[String]) -> Option<IDataObject> {
     unsafe {
         let mut ids = vec![];
         for p in paths {
@@ -189,25 +132,6 @@ fn data_object(paths: &[String]) -> Option<IDataObject> {
         let r = if ids.is_empty() { None } else { SHCreateShellItemArrayFromIDLists(&ids).ok().and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject).ok()) };
         ids.iter().for_each(|i| CoTaskMemFree(Some(*i as *const _)));
         r
-    }
-}
-
-/// Arrastra archivos hacia otros programas, igual que el Explorador: Ctrl copia, Mayús mueve. No vuelve hasta
-/// soltar; se llama desde el hilo de la ventana, que es donde OLE atiende el ratón.
-pub fn drag_files(h: Option<HWND>, paths: &[String], img: Option<eframe::egui::ColorImage>) {
-    use windows::Win32::System::Ole::*;
-    let Some(data) = data_object(paths) else { return };
-    unsafe {
-        if let Some((bmp, w, hh)) = img.and_then(|i| drag_bitmap(&i, paths.len())) {
-            let di = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: hh }, ptOffset: POINT { x: w / 2, y: hh - 12 }, hbmpDragImage: bmp, crColorKey: COLORREF(u32::MAX) };
-            let ok = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).and_then(|d| d.InitializeFromBitmap(&di, &data));
-            if ok.is_err() {
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(bmp.into());
-            }
-        }
-        if let Err(e) = SHDoDragDrop(h, &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK) {
-            crate::model::anota(&format!("arrastre: {e}"));
-        }
     }
 }
 
@@ -319,6 +243,11 @@ pub fn associated() -> (usize, usize) {
     (n.count(), FOTOS.len() + VIDEOS.len())
 }
 
+/// Abre una página de la Configuración de Windows.
+pub fn settings_page(p: &str) {
+    unsafe { ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(format!("ms-settings:{p}")), None, None, SW_SHOWNORMAL) };
+}
+
 pub fn open_defaults() {
     unsafe { ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from("ms-settings:defaultapps?registeredAppUser=Liv"), None, None, SW_SHOWNORMAL) };
 }
@@ -348,13 +277,7 @@ mod tests {
         let f: Vec<String> = [d.join("uno").join("a.jpg"), d.join("dos ñ").join("b é.mp4")].iter().map(|p| p.to_str().unwrap().to_string()).collect();
         f.iter().for_each(|p| std::fs::write(p, b"x").unwrap());
         let data = data_object(&f).expect("sin objeto de datos");
-        let img = eframe::egui::ColorImage::filled([320, 200], eframe::egui::Color32::from_rgb(90, 160, 120));
         unsafe {
-            let (bmp, w, h) = drag_bitmap(&img, 27).unwrap();
-            assert_eq!((w, h), (132, 82));
-            let di = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: POINT { x: w / 2, y: h - 12 }, hbmpDragImage: bmp, crColorKey: COLORREF(u32::MAX) };
-            let help: IDragSourceHelper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).unwrap();
-            help.InitializeFromBitmap(&di, &data).unwrap();
             let it: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(d.join("destino").to_str().unwrap()), None).unwrap();
             let t: IDropTarget = it.BindToHandler(None, &BHID_SFUIObject).unwrap();
             let keys = windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS(1 | 8); // botón izquierdo y Ctrl: copiar
@@ -375,23 +298,5 @@ mod tests {
         }
         assert!(f.iter().all(|p| std::path::Path::new(p).exists()), "copiar no debe quitar los originales");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// Con LIV_VER deja la imagen del puntero en un archivo para mirarla.
-    #[test]
-    fn imagen_del_puntero() {
-        use windows::Win32::Graphics::Gdi::*;
-        let px = (0..320 * 200).map(|i| eframe::egui::Color32::from_rgb((i % 320 * 255 / 320) as u8, (i / 320 * 255 / 200) as u8, 180)).collect();
-        let (b, w, h) = unsafe { drag_bitmap(&eframe::egui::ColorImage::new([320, 200], px), 1234567890 % 10000).unwrap() };
-        let mut o = BITMAP::default();
-        unsafe { GetObjectW(b.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut o as *mut _ as *mut _)) };
-        let s = unsafe { std::slice::from_raw_parts(o.bmBits as *const u32, (w * h) as usize) };
-        assert_eq!(s[0] >> 24, 0, "esquina transparente");
-        assert!(s[(h / 2 * w + w / 2) as usize] >> 24 > 200);
-        if let Ok(f) = std::env::var("LIV_VER") {
-            let v: Vec<u8> = s.iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8, (c >> 24) as u8]).collect();
-            image::RgbaImage::from_raw(w as u32, h as u32, v).unwrap().save(f).unwrap();
-        }
-        unsafe { let _ = DeleteObject(b.into()); }
     }
 }

@@ -194,16 +194,22 @@ fn shrink(i: ColorImage, max: u32) -> ColorImage {
     ColorImage::from_rgb([nw, nh], &o)
 }
 
+/// Letras del sistema; se cargan una sola vez.
+pub fn fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    static FONTS: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut d = resvg::usvg::fontdb::Database::new();
+            d.load_system_fonts();
+            d.into()
+        })
+        .clone()
+}
+
 fn svg(path: &Path, max: u32) -> Option<Pic> {
     use resvg::{tiny_skia, usvg};
-    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let fonts = FONTS.get_or_init(|| {
-        let mut d = usvg::fontdb::Database::new();
-        d.load_system_fonts();
-        d.into()
-    });
     let b = std::fs::read(path).ok()?;
-    let o = usvg::Options { fontdb: fonts.clone(), resources_dir: path.parent().map(|p| p.into()), ..Default::default() };
+    let o = usvg::Options { fontdb: fonts(), resources_dir: path.parent().map(|p| p.into()), ..Default::default() };
     let t = usvg::Tree::from_data(&b, &o).ok()?;
     let (w, h) = (t.size().width(), t.size().height());
     // es vectorial: se dibuja al tamaño pedido, sin perder nitidez

@@ -3,13 +3,38 @@ use crate::app::{spinner, App};
 use crate::edit::{self, *};
 use crate::model::*;
 use crate::theme::{ic, Theme, *};
-use crate::viewer::{brow, chips, srow, title, wheel, Viewer};
+use crate::marks::{self, Kind as Pen, Mark};
+use crate::viewer::{brow, srow, title, wheel, Viewer};
 use crate::{decode, winutil};
 use eframe::egui::{self, *};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
-const ASPECTS: [(&str, f32); 7] = [("Libre", 0.0), ("Original", -1.0), ("1:1", 1.0), ("4:3", 4.0 / 3.0), ("3:2", 1.5), ("5:4", 1.25), ("16:9", 16.0 / 9.0)];
+/// Proporciones: nombre, ancho entre alto (0 libre, -1 la de la foto) y detalle.
+const ASPECTS: [(&str, f32, &str); 22] = [
+    ("Forma libre", 0.0, "Sin proporción fija"),
+    ("Original", -1.0, "La misma de la foto"),
+    ("Cuadrado", 1.0, "1:1"),
+    ("9:16", 9.0 / 16.0, "Vertical de celular"),
+    ("16:9", 16.0 / 9.0, "Panorámica de video"),
+    ("4:5", 0.8, ""),
+    ("5:4", 1.25, ""),
+    ("3:4", 0.75, ""),
+    ("4:3", 4.0 / 3.0, ""),
+    ("2:3", 2.0 / 3.0, ""),
+    ("3:2", 1.5, ""),
+    ("5:7", 5.0 / 7.0, ""),
+    ("7:5", 1.4, ""),
+    ("1:2", 0.5, ""),
+    ("2:1", 2.0, ""),
+    ("Historia de Instagram", 9.0 / 16.0, "9:16 · 1080 × 1920"),
+    ("Publicación de Instagram", 0.8, "4:5 · 1080 × 1350"),
+    ("Publicación de Facebook", 1200.0 / 630.0, "1,91:1 · 1200 × 630"),
+    ("Portada de X", 3.0, "3:1 · 1500 × 500"),
+    ("YouTube", 16.0 / 9.0, "Miniatura 16:9 · 1280 × 720"),
+    ("Portada de LinkedIn", 4.0, "4:1 · 1584 × 396"),
+    ("Publicación de LinkedIn", 1200.0 / 627.0, "1,91:1 · 1200 × 627"),
+];
 
 pub struct Editor {
     path: String,
@@ -28,11 +53,11 @@ pub struct Editor {
     work: Worker,
     pub p: Params,
     start: Params,
-    hist: Vec<Params>,
+    hist: Vec<(Params, Arc<Vec<Mark>>)>,
+    pub ink: Ink,
     at: usize,
     pub tab: u8,
     aspect: usize,
-    tall: bool,
     /// borde que se arrastra y recorte (en píxeles) al empezar
     grip: Option<(i32, i32, [f32; 4], Pos2)>,
     view: Option<Rect>,
@@ -69,7 +94,7 @@ fn shrink(i: &ColorImage, max: usize) -> ColorImage {
 
 impl Editor {
     pub fn state(&self) -> String {
-        format!("{:?} · pasos {}/{} · pregunta {} · guardando {} · al día {}", self.p, self.at, self.hist.len(), self.ask, self.saving.is_some(), self.shown == self.asked)
+        format!("{:?} · trazos {} · escribiendo {:?} · pasos {}/{} · pregunta {} · guardando {} · al día {}", self.p, self.ink.marks.len(), self.ink.typing.as_ref().map(|m| &m.text), self.at, self.hist.len(), self.ask, self.saving.is_some(), self.shown == self.asked)
     }
     pub fn new(ctx: &Context, path: &str, flip: bool, rot: i32) -> Editor {
         let (tx, load) = channel();
@@ -81,6 +106,7 @@ impl Editor {
         });
         // lo que ya se había girado al mirar la foto se conserva
         let p = Params { flip, rot: rot.rem_euclid(4) as u8, ..Default::default() };
+        let ink = Ink::new();
         Editor {
             path: path.into(),
             load,
@@ -95,11 +121,11 @@ impl Editor {
             work: Worker::new(ctx),
             p,
             start: Params::default(),
-            hist: vec![p],
+            hist: vec![(p, ink.marks.clone())],
+            ink,
             at: 0,
             tab: 1,
             aspect: 0,
-            tall: false,
             grip: None,
             view: None,
             snap: false,
@@ -114,11 +140,13 @@ impl Editor {
         }
     }
     pub fn dirty(&self) -> bool {
-        self.p != self.start
+        self.p != self.start || !self.ink.marks.is_empty() || self.ink.typing.is_some()
     }
     /// Salir; si hay cambios, primero pregunta.
     pub fn quit(&mut self) {
         if self.saving.is_some() {
+        } else if self.ink.typing.is_some() {
+            self.ink.end_text();
         } else if self.ask {
             self.ask = false;
         } else if self.dirty() {
@@ -131,7 +159,8 @@ impl Editor {
         let n = self.at as i32 + d;
         if n >= 0 && (n as usize) < self.hist.len() {
             self.at = n as usize;
-            self.p = self.hist[self.at];
+            self.p = self.hist[self.at].0;
+            self.ink.set(self.hist[self.at].1.clone());
             self.snap = true;
             self.aspect = 0; // la proporción fija pudo ser de otro paso
         }
@@ -144,10 +173,10 @@ impl Editor {
         let (w, h) = self.frame();
         let r = match ASPECTS[self.aspect].1 {
             0.0 => return None,
-            r if r < 0.0 => (w / h).max(h / w),
+            r if r < 0.0 => w / h,
             r => r,
         };
-        Some(if self.tall { 1.0 / r } else { r })
+        Some(r)
     }
     fn crop_px(&self) -> [f32; 4] {
         let ((w, h), c) = (self.frame(), self.p.crop);
@@ -165,7 +194,11 @@ impl Editor {
     }
     fn turn(&mut self, right: bool) {
         self.p.turn(right);
-        self.tall = !self.tall;
+        // la proporción gira con la foto: 9:16 pasa a 16:9
+        let r = ASPECTS[self.aspect].1;
+        if r > 0.0 {
+            self.aspect = ASPECTS.iter().position(|a| (a.1 * r - 1.0).abs() < 0.001).unwrap_or(0);
+        }
         self.snap = true;
     }
 }
@@ -196,7 +229,6 @@ impl App {
                     e.solid = s.img.pixels().iter().all(|c| c.a() == 255);
                     e.small = Some(Arc::new(Src::new(shrink(&s.img, 150))));
                     (e.src, e.full) = (Some(Arc::new(s)), (w, h));
-                    e.tall = h > w;
                 }
                 None => e.failed = true,
             }
@@ -241,7 +273,9 @@ impl App {
             self.editor_top(ui, e, free, &th, &mut compare);
             self.editor_panel(ui, e, panel, &th, now);
         });
-        if !blocked {
+        if !blocked && e.ink.typing.is_some() {
+            e.ink.keys(ui);
+        } else if !blocked {
             let (z, y, s) = ui.input_mut(|i| {
                 let y = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | i.consume_key(Modifiers::COMMAND, Key::Y);
                 (i.consume_key(Modifiers::COMMAND, Key::Z), y, i.consume_key(Modifiers::COMMAND, Key::S))
@@ -253,7 +287,7 @@ impl App {
                 self.save_edit(&ctx, e, false);
             }
             compare |= ui.input(|i| i.key_down(Key::Space));
-            for (k, t) in [(Key::Num1, 0), (Key::Num2, 1), (Key::Num3, 2)] {
+            for (k, t) in [(Key::Num1, 0), (Key::Num2, 1), (Key::Num3, 2), (Key::Num4, 3)] {
                 if ui.input(|i| i.key_pressed(k)) {
                     e.tab = t;
                 }
@@ -274,9 +308,9 @@ impl App {
             self.editor_stage(ui, e, free, area, &th, compare, blocked);
         }
         // un paso en el historial cada vez que se suelta el ratón o se termina de pulsar
-        if !ui.input(|i| i.pointer.any_down()) && e.p != e.hist[e.at] {
+        if !ui.input(|i| i.pointer.any_down()) && (e.p != e.hist[e.at].0 || !Arc::ptr_eq(&e.ink.marks, &e.hist[e.at].1)) {
             e.hist.truncate(e.at + 1);
-            e.hist.push(e.p);
+            e.hist.push((e.p, e.ink.marks.clone()));
             if e.hist.len() > 200 {
                 e.hist.remove(0);
             }
@@ -310,13 +344,15 @@ impl App {
     }
 
     fn save_edit(&mut self, ctx: &Context, e: &mut Editor, replace: bool) {
+        e.ink.end_text();
         let (tx, rx) = channel();
         let (path, p, c) = (e.path.clone(), e.p, ctx.clone());
+        let (marks, full) = (e.ink.marks.clone(), e.full);
         e.saving = Some((rx, replace));
         std::thread::spawn(move || {
             // la papelera de Windows necesita COM en este hilo
             winutil::com_init();
-            let _ = tx.send(edit::save(&path, &p, replace));
+            let _ = tx.send(edit::save(&path, &p, &marks, full, replace));
             c.request_repaint();
         });
     }
@@ -367,10 +403,12 @@ impl App {
                 e.pan = q - (q - e.pan) * (z / e.zoom);
                 e.zoom = z;
             }
-            if resp.dragged() {
+            // al dibujar, el botón izquierdo pinta y el derecho o la rueda mueven la foto
+            let ink = e.tab == 3;
+            if if ink { resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) } else { resp.dragged() } {
                 e.pan += resp.drag_delta();
             }
-            if resp.double_clicked() {
+            if resp.double_clicked() && !ink {
                 (e.zoom, e.pan) = if e.zoom > 1.0 { (1.0, Vec2::ZERO) } else { (2.5, Vec2::ZERO) };
             }
             let lim = ((crop.size() * fit(crop) * e.zoom - area.size()) / 2.0).max(Vec2::ZERO);
@@ -409,6 +447,16 @@ impl App {
             shadow(ui.painter(), vis.intersect(room), 2, 30, Color32::from_black_alpha(80));
         }
         ui.painter().with_clip_rect(vis.intersect(room)).add(Shape::mesh(m));
+        if e.tab != 3 {
+            e.ink.end_text();
+        }
+        if !compare {
+            let view = View { org, s, g, geo: e.p.geometry(), unit: crop.width().max(crop.height()) / 1000.0, ppp: ctx.pixels_per_point(), clip: vis.intersect(room) };
+            if e.tab == 3 && !blocked {
+                e.ink.input(ui, &resp, &view);
+            }
+            e.ink.paint(ui, &view, goal, th);
+        }
         if !cropping {
             return;
         }
@@ -506,15 +554,28 @@ impl App {
         if ibtn(ui, th, Rect::from_center_size(pos2(r.right() - 26.0, r.top() + 26.0), vec2(32.0, 32.0)), "ed-x", ic::CLOSE, "Salir de la edición (Esc)", Btn { size: 10.0, ..Default::default() }).clicked() {
             e.quit();
         }
-        let q = Rect::from_min_size(pos2(r.left() + 16.0, r.top() + 54.0), vec2(r.width() - 32.0, 34.0));
-        if let Some(i) = segments(ui, th, q, Id::unique("ed-pest"), &["Recortar", "Ajustes", "Filtros"], e.tab as usize, semi(12.5), &[]) {
-            e.tab = i as u8;
+        let q = Rect::from_min_size(pos2(r.left() + 16.0, r.top() + 50.0), vec2(r.width() - 32.0, 58.0));
+        for (i, (ico, s)) in [(ic::CROP, "Recortar"), (ic::ADJUST, "Ajustes"), (ic::WAND, "Filtros"), (ic::DRAW, "Dibujar")].into_iter().enumerate() {
+            let w = q.width() / 4.0;
+            let c = Rect::from_min_size(pos2(q.left() + w * i as f32, q.top()), vec2(w, q.height())).shrink2(vec2(3.0, 0.0));
+            let rs = ui.interact(c, Id::unique(("ed-pest", i)), Sense::click());
+            let on = e.tab as usize == i;
+            let t = ctx.animate_bool_with_time(rs.id.with("t"), on, 0.16);
+            if on || rs.hovered() {
+                ui.painter().rect_filled(c, 11.0, if on { th.soft } else { th.hover });
+            }
+            let col = th.text.lerp_to_gamma(th.accent, t);
+            ui.painter().text(pos2(c.center().x, c.top() + 21.0), Align2::CENTER_CENTER, ico, icon(18.0), col);
+            ui.painter().text(pos2(c.center().x, c.top() + 43.0), Align2::CENTER_CENTER, s, if on { semi(12.0) } else { reg(12.0) }, col);
+            if rs.clicked() {
+                e.tab = i as u8;
+            }
         }
         if e.src.is_none() {
             return;
         }
         let foot = if rewritable(&e.path) { 104.0 } else { 62.0 };
-        let body = Rect::from_min_max(pos2(r.left() + 20.0, r.top() + 98.0), pos2(r.right() - 8.0, r.bottom() - foot));
+        let body = Rect::from_min_max(pos2(r.left() + 20.0, r.top() + 116.0), pos2(r.right() - 8.0, r.bottom() - foot));
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             ui.set_clip_rect(body.expand2(vec2(5.0, 0.0)));
             ScrollArea::vertical().id_salt(("ed-cuerpo", e.tab)).auto_shrink(false).show(ui, |ui| {
@@ -522,7 +583,8 @@ impl App {
                 match e.tab {
                     0 => Self::ed_crop(ui, e, th),
                     1 => Self::ed_adjust(ui, e, th),
-                    _ => Self::ed_filters(ui, e, th),
+                    2 => Self::ed_filters(ui, e, th),
+                    _ => e.ink.panel(ui, th),
                 }
                 ui.add_space(12.0);
             });
@@ -556,26 +618,7 @@ impl App {
     }
 
     fn ed_crop(ui: &mut Ui, e: &mut Editor, th: &Theme) {
-        title(ui, th, "Proporción");
-        let names: Vec<&str> = ASPECTS.iter().map(|a| a.0).collect();
-        for (n, k) in [(0..4, "ed-p1"), (4..7, "ed-p2")] {
-            let o = n.start;
-            if let Some(i) = chips(ui, th, k, &names[n], |i| e.aspect == i + o) {
-                e.aspect = i + o;
-                e.apply_ratio();
-            }
-            ui.add_space(3.0);
-        }
-        if e.aspect != 0 && ASPECTS[e.aspect].1 != 1.0 {
-            if let Some(i) = crate::viewer::segs(ui, th, "ed-ori", &["Horizontal", "Vertical"], e.tall as usize) {
-                e.tall = i == 1;
-                e.apply_ratio();
-            }
-        }
-        title(ui, th, "Enderezar");
-        srow(ui, th, "Ángulo", &mut e.p.ang, -45.0, 45.0, 0.0, |x| if x == 0.0 { "0°".into() } else { format!("{x:+.1}°") });
-        e.p.ang = (e.p.ang * 10.0).round() / 10.0;
-        title(ui, th, "Girar y voltear");
+        title(ui, th, "Girar");
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
         let w = r.width() / 4.0;
         for (i, (id, ico, tip)) in [("ed-gi", ic::ROT_L, "Girar a la izquierda (Mayús+R)"), ("ed-gd", ic::ROTATE, "Girar a la derecha (R)"), ("ed-vh", ic::FLIP, "Voltear en horizontal"), ("ed-vv", ic::FLIP, "Voltear en vertical")].into_iter().enumerate() {
@@ -599,6 +642,51 @@ impl App {
                         e.snap = true;
                     }
                 }
+            }
+        }
+        title(ui, th, "Enderezar");
+        srow(ui, th, "Ángulo", &mut e.p.ang, -45.0, 45.0, 0.0, |x| if x == 0.0 { "0°".into() } else { format!("{x:+.1}°") });
+        e.p.ang = (e.p.ang * 10.0).round() / 10.0;
+        title(ui, th, "Relación de aspecto");
+        let (gap, cols, ch) = (7.0, 4, 66.0);
+        let w = (ui.available_width() - gap * 3.0) / cols as f32;
+        let n = ASPECTS.len();
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), n.div_ceil(cols) as f32 * (ch + gap)), Sense::hover());
+        for (i, (name, ra, tip)) in ASPECTS.iter().enumerate() {
+            let q = Rect::from_min_size(r.min + vec2((i % cols) as f32 * (w + gap), (i / cols) as f32 * (ch + gap)), vec2(w, ch));
+            let rs = ui.interact(q, Id::unique(("ed-asp", i)), Sense::click());
+            let on = e.aspect == i;
+            let p = ui.painter();
+            p.rect(q, 11.0, if on { th.soft } else { th.hover }, Stroke::new(if on { 1.8 } else { 1.0 }, if on || rs.hovered() { th.accent } else { th.line }), StrokeKind::Inside);
+            let col = if on { th.accent } else { th.text };
+            let long = name.len() > 11;
+            let c = pos2(q.center().x, q.top() + if long { 18.0 } else { 23.0 });
+            let st = Stroke::new(1.5, col);
+            match *ra {
+                0.0 => {
+                    // sólo esquinas: nada queda fijo
+                    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0f32)] {
+                        let k = c + vec2(9.0 * sx, 9.0 * sy);
+                        p.add(Shape::line(vec![k - vec2(6.0 * sx, 0.0), k, k - vec2(0.0, 6.0 * sy)], st));
+                    }
+                }
+                x if x < 0.0 => {
+                    p.text(c, Align2::CENTER_CENTER, ic::PHOTO, icon(18.0), col);
+                }
+                x => {
+                    let m = if long { 19.0 } else { 23.0 };
+                    let z = if x > 1.0 { vec2(m * 1.25, (m * 1.25 / x).max(7.0)) } else { vec2(m * x, m) };
+                    p.rect_stroke(Rect::from_center_size(c, z), 3.0, st, StrokeKind::Middle);
+                }
+            }
+            let mut job = text::LayoutJob::simple((*name).into(), if on { semi(if long { 10.0 } else { 11.5 }) } else { reg(if long { 10.0 } else { 11.5 }) }, col, w - 6.0);
+            job.halign = Align::Center;
+            let g = p.layout_job(job);
+            p.galley(pos2(q.center().x, q.bottom() - if long { 20.0 } else { 16.0 } - g.size().y / 2.0), g, col);
+            let rs = if tip.is_empty() { rs } else { rs.on_hover_text(*tip) };
+            if rs.clicked() {
+                e.aspect = i;
+                e.apply_ratio();
             }
         }
         ui.add_space(8.0);
@@ -667,4 +755,517 @@ impl App {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- dibujo
+
+type Geo = (bool, u8, f32, [f32; 4]);
+
+/// De qué manera se ve el cuadro en pantalla.
+pub struct View {
+    org: Pos2,
+    s: f32,
+    /// de la foto original al cuadro girado
+    g: Aff,
+    geo: Geo,
+    /// una milésima del lado mayor de lo visible: los grosores no dependen del tamaño de la foto
+    unit: f32,
+    ppp: f32,
+    clip: Rect,
+}
+impl View {
+    fn to(&self, p: Pos2) -> Pos2 {
+        self.org + p.to_vec2() * self.s
+    }
+    fn from(&self, p: Pos2) -> Pos2 {
+        ((p - self.org) / self.s).to_pos2()
+    }
+}
+
+struct Layer {
+    px: Vec<Color32>,
+    size: [usize; 2],
+    tex: TextureHandle,
+    rev: u64,
+    geo: Geo,
+    /// zona del cuadro que cubre y píxeles por punto de cuadro
+    zone: Rect,
+    k: f32,
+    at: f64,
+}
+
+const COLORS: [u32; 16] = [0x111014, 0xffffff, 0x8a8794, 0xe5383b, 0xff7a1a, 0xffd21f, 0x8ac926, 0x1f9d6b, 0x18b8c9, 0x2f7fd6, 0x2b3a8f, 0x7c5ce0, 0xb79cf2, 0xe056b8, 0xffb3c7, 0x7a4a2b];
+const TOOLS: [(Pen, &str, &str); 10] = [
+    (Pen::Pencil, "Lápiz", "Trazo parejo y fino"),
+    (Pen::Pen, "Pluma", "Más fino cuanto más rápido"),
+    (Pen::Marker, "Marcador", "Resalta y deja ver lo de abajo"),
+    (Pen::Brush, "Pincel", "Puntas afinadas"),
+    (Pen::Line, "Línea", "Mayús: cada 45°"),
+    (Pen::Arrow, "Flecha", "Mayús: cada 45°"),
+    (Pen::Box, "Rectángulo", "Mayús: cuadrado"),
+    (Pen::Oval, "Óvalo", "Mayús: círculo"),
+    (Pen::Text, "Texto", "Pulsa en la foto y escribe; arrastra un texto para moverlo"),
+    (Pen::Eraser, "Borrador", "Quita los trazos que toca"),
+];
+
+pub struct Ink {
+    pub marks: Arc<Vec<Mark>>,
+    pub typing: Option<Mark>,
+    tool: usize,
+    /// grosor y opacidad de cada herramienta
+    set: [(f32, f32); 10],
+    col: Color32,
+    /// el marcador lleva su propio color
+    hi: Color32,
+    fill: bool,
+    live: Option<Mark>,
+    /// texto que se está moviendo: cuál, dónde se tomó, su sitio y si ya se movió
+    held: Option<(usize, Pos2, [f32; 3], bool)>,
+    rev: u64,
+    live_rev: u64,
+    /// lo único que cambió desde la última capa fue añadir el último trazo
+    added: bool,
+    base: Option<Layer>,
+    top: Option<Layer>,
+    samples: Vec<TextureHandle>,
+    samples_for: Option<(Color32, Color32, Color32, u32)>,
+    /// zona visible en el último dibujo del cuadro
+    unit: f32,
+    caret: Option<(u64, f32)>,
+}
+
+fn paint_layer(ctx: &Context, slot: &mut Option<Layer>, marks: &[Mark], g: &Aff, geo: Geo, zone: Rect, scale: f32, rev: u64, one_more: bool) {
+    let zone = Rect::from_min_max(zone.min, zone.min.max(zone.max));
+    // tope de puntos: muy de cerca se ve algo más suave, pero nunca se atasca
+    let k = scale.min(3000.0 / zone.width().max(zone.height()).max(1.0));
+    let now = ctx.input(|i| i.time);
+    if let Some(l) = slot {
+        let same = l.zone == zone && l.k == k && l.geo == geo;
+        if same && l.rev == rev {
+            return;
+        }
+        if l.rev == rev && l.geo == geo && l.zone == zone && now - l.at < 0.12 {
+            // acercando: se estira la capa que hay y se rehace al parar
+            ctx.request_repaint_after_secs(0.13);
+            return;
+        }
+        if same && one_more && l.rev + 1 == rev {
+            let view = marks::mul(&Aff([k, 0.0, -zone.left() * k, 0.0, k, -zone.top() * k]), g);
+            marks::draw(&marks[marks.len() - 1..], &mut l.px, l.size[0], l.size[1], &view);
+            l.tex.set(ColorImage::new(l.size, l.px.clone()), TextureOptions::LINEAR);
+            (l.rev, l.at) = (rev, now);
+            return;
+        }
+    }
+    let img = marks::layer(marks, g, zone, k);
+    let size = img.resolution();
+    let px = img.pixels().to_vec();
+    let tex = match slot.take() {
+        Some(mut l) => {
+            l.tex.set(img, TextureOptions::LINEAR);
+            l.tex
+        }
+        None => ctx.load_texture("trazos", img, TextureOptions::LINEAR),
+    };
+    *slot = Some(Layer { px, size, tex, rev, geo, zone, k, at: now });
+}
+
+impl Ink {
+    fn new() -> Ink {
+        Ink {
+            marks: Default::default(),
+            typing: None,
+            tool: 0,
+            set: [(5.0, 1.0), (9.0, 1.0), (30.0, 0.4), (22.0, 1.0), (6.0, 1.0), (8.0, 1.0), (6.0, 1.0), (6.0, 1.0), (50.0, 1.0), (24.0, 1.0)],
+            col: Color32::from_rgb(0xe5, 0x38, 0x3b),
+            hi: Color32::from_rgb(0xff, 0xd2, 0x1f),
+            fill: false,
+            live: None,
+            held: None,
+            rev: 1,
+            live_rev: 1,
+            added: false,
+            base: None,
+            top: None,
+            samples: vec![],
+            samples_for: None,
+            unit: 1.0,
+            caret: None,
+        }
+    }
+    fn edit(&mut self) -> &mut Vec<Mark> {
+        self.rev += 1;
+        self.added = false;
+        Arc::make_mut(&mut self.marks)
+    }
+    fn set(&mut self, m: Arc<Vec<Mark>>) {
+        self.end_text();
+        self.rev += 1;
+        self.added = false;
+        self.marks = m;
+    }
+    fn push(&mut self, m: Mark) {
+        self.edit().push(m);
+        self.added = true;
+    }
+    pub fn end_text(&mut self) {
+        if let Some(m) = self.typing.take() {
+            if !m.text.trim().is_empty() {
+                self.push(m);
+            }
+            self.live_rev += 1;
+        }
+    }
+    fn color(&self) -> Color32 {
+        if TOOLS[self.tool].0 == Pen::Marker { self.hi } else { self.col }
+    }
+    fn mark(&self, at: Pos2, v: &View) -> Mark {
+        let (w, op) = self.set[self.tool];
+        Mark { kind: TOOLS[self.tool].0, pts: vec![[at.x, at.y, 1.0]], col: self.color(), op, w: w * v.unit, fill: self.fill, text: String::new(), to_src: v.g.inv() }
+    }
+    /// Teclas mientras se escribe un texto sobre la foto.
+    fn keys(&mut self, ui: &Ui) {
+        let Some(m) = &mut self.typing else { return };
+        let mut end = false;
+        for e in ui.input(|i| i.events.clone()) {
+            match e {
+                Event::Text(s) | Event::Paste(s) => m.text += &s.replace("\r\n", "\n").replace('\t', "    "),
+                Event::Key { key: Key::Backspace, pressed: true, modifiers, .. } => {
+                    if modifiers.command {
+                        let t = m.text.trim_end();
+                        m.text = t[..t.rfind([' ', '\n']).map_or(0, |i| i + 1)].to_string();
+                    } else {
+                        m.text.pop();
+                    }
+                }
+                Event::Key { key: Key::Enter, pressed: true, modifiers, .. } => {
+                    if modifiers.command { end = true } else { m.text.push('\n') }
+                }
+                _ => continue,
+            }
+            self.live_rev += 1;
+        }
+        if end {
+            self.end_text();
+        }
+    }
+    fn input(&mut self, ui: &Ui, resp: &Response, v: &View) {
+        let ctx = ui.ctx().clone();
+        self.unit = v.unit;
+        let kind = TOOLS[self.tool].0;
+        let (down, held, up, from, at, shift) = ui.input(|i| (i.pointer.button_pressed(PointerButton::Primary), i.pointer.primary_down(), i.pointer.button_released(PointerButton::Primary), i.pointer.press_origin(), i.pointer.latest_pos(), i.modifiers.shift));
+        let rad = self.set[self.tool].0 * v.unit / 2.0;
+        if down && resp.contains_pointer() {
+            let q = v.from(from.or(at).unwrap_or_default());
+            match kind {
+                Pen::Eraser => {}
+                Pen::Text => {
+                    let was = self.typing.is_some();
+                    self.end_text();
+                    let hit = self.marks.iter().rposition(|m| m.kind == Pen::Text && m.touches(q, 0.0, &v.g));
+                    match hit {
+                        Some(i) => self.held = Some((i, q, self.marks[i].pts[0], false)),
+                        None if was => {} // pulsar fuera sólo termina el texto anterior
+                        None => {
+                            let mut m = self.mark(q, v);
+                            m.pts[0][1] -= m.w * 0.6; // el renglón queda a la altura del puntero
+                            self.typing = Some(m);
+                            self.live_rev += 1;
+                        }
+                    }
+                }
+                _ => self.live = Some(self.mark(q, v)),
+            }
+        }
+        if held {
+            let moves: Vec<Pos2> = ui.input(|i| i.events.iter().filter_map(|e| if let Event::PointerMoved(p) = e { Some(*p) } else { None }).collect());
+            if kind == Pen::Eraser && resp.is_pointer_button_down_on() {
+                for p in moves.iter().copied().chain(from.filter(|_| down)) {
+                    let q = v.from(p);
+                    if self.marks.iter().any(|m| m.touches(q, rad, &v.g)) {
+                        self.edit().retain(|m| !m.touches(q, rad, &v.g));
+                    }
+                }
+            } else if let Some((i, q0, p0, _)) = self.held {
+                if let Some(p) = at {
+                    // el desplazamiento se pasa a las medidas en que se escribió
+                    let k = marks::mul(&v.g, &self.marks[i].to_src).inv();
+                    let (a, b) = (k.at(q0.x, q0.y), v.from(p));
+                    let b = k.at(b.x, b.y);
+                    let d = (b.0 - a.0, b.1 - a.1);
+                    if (p - v.to(q0)).length() > 4.0 || self.held.unwrap().3 {
+                        self.held.as_mut().unwrap().3 = true;
+                        self.edit()[i].pts[0] = [p0[0] + d.0, p0[1] + d.1, 1.0];
+                    }
+                }
+            } else if let Some(m) = &mut self.live {
+                match kind {
+                    Pen::Line | Pen::Arrow | Pen::Box | Pen::Oval => {
+                        if let Some(p) = at {
+                            let a = pos2(m.pts[0][0], m.pts[0][1]);
+                            let mut d = v.from(p) - a;
+                            if shift && matches!(kind, Pen::Box | Pen::Oval) {
+                                let l = d.x.abs().max(d.y.abs());
+                                d = vec2(l * d.x.signum(), l * d.y.signum());
+                            } else if shift {
+                                let q = std::f32::consts::FRAC_PI_4;
+                                d = Vec2::angled((d.angle() / q).round() * q) * d.length();
+                            }
+                            m.pts.truncate(1);
+                            m.pts.push([a.x + d.x, a.y + d.y, 1.0]);
+                        }
+                    }
+                    _ => {
+                        for p in moves {
+                            let q = v.from(p);
+                            let l = *m.pts.last().unwrap();
+                            let far = (q - pos2(l[0], l[1])).length() * v.s;
+                            if far < 1.5 {
+                                continue;
+                            }
+                            // más rápido, más fino; suavizado para que no tiemble
+                            let k = (1.25 - far / 70.0).clamp(0.45, 1.25);
+                            m.pts.push([q.x, q.y, l[2] * 0.7 + k * 0.3]);
+                        }
+                    }
+                }
+                self.live_rev += 1;
+            }
+        }
+        if up || !held {
+            if let Some(m) = self.live.take() {
+                let shape = matches!(m.kind, Pen::Line | Pen::Arrow | Pen::Box | Pen::Oval);
+                let long = m.pts.last().map_or(0.0, |p| ((p[0] - m.pts[0][0]).powi(2) + (p[1] - m.pts[0][1]).powi(2)).sqrt()) * v.s;
+                if !shape || (m.pts.len() > 1 && long > 4.0) {
+                    self.push(m);
+                }
+                self.live_rev += 1;
+            }
+            if let Some((i, _, _, moved)) = self.held.take() {
+                if !moved {
+                    // un clic sobre un texto lo vuelve a abrir
+                    self.typing = Some(self.edit().remove(i));
+                    self.live_rev += 1;
+                }
+            }
+        }
+        // puntero: el tamaño real de lo que se va a pintar
+        if let Some(p) = at.filter(|_| resp.contains_pointer() || self.live.is_some()) {
+            match kind {
+                Pen::Text => {
+                    let over = self.held.is_some() || self.marks.iter().any(|m| m.kind == Pen::Text && m.touches(v.from(p), 0.0, &v.g));
+                    ctx.set_cursor_icon(if over { CursorIcon::Move } else { CursorIcon::Text });
+                }
+                Pen::Pencil | Pen::Pen | Pen::Marker | Pen::Brush | Pen::Eraser => {
+                    ctx.set_cursor_icon(CursorIcon::None);
+                    let r = (rad * v.s).max(2.0);
+                    let q = ui.painter();
+                    q.circle_stroke(p, r + 1.0, Stroke::new(1.0, Color32::from_black_alpha(150)));
+                    q.circle(p, r, if kind == Pen::Eraser { Color32::from_white_alpha(60) } else { Color32::TRANSPARENT }, Stroke::new(1.0, Color32::WHITE));
+                    if r < 6.0 {
+                        // demasiado chico para verse: cuatro rayitas alrededor
+                        for d in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] {
+                            q.line_segment([p + d * (r + 4.0), p + d * (r + 9.0)], Stroke::new(3.0, Color32::from_black_alpha(120)));
+                            q.line_segment([p + d * (r + 4.0), p + d * (r + 9.0)], Stroke::new(1.2, Color32::WHITE));
+                        }
+                    }
+                }
+                _ => ctx.set_cursor_icon(CursorIcon::Crosshair),
+            }
+        }
+    }
+    fn paint(&mut self, ui: &Ui, v: &View, zone: Rect, th: &Theme) {
+        let ctx = ui.ctx().clone();
+        let k = v.s * v.ppp;
+        let show = |l: &Option<Layer>, p: &Painter| {
+            if let Some(l) = l {
+                let r = Rect::from_min_size(l.zone.min, vec2(l.size[0] as f32, l.size[1] as f32) / l.k);
+                p.image(l.tex.id(), Rect::from_min_max(v.to(r.min), v.to(r.max)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+        };
+        let p = ui.painter().with_clip_rect(v.clip);
+        if !self.marks.is_empty() {
+            paint_layer(&ctx, &mut self.base, &self.marks, &v.g, v.geo, zone, k, self.rev, self.added);
+            show(&self.base, &p);
+        }
+        let Some(m) = self.live.as_ref().or(self.typing.as_ref()) else { return };
+        // lo que se está dibujando va aparte y sólo ocupa su propia zona
+        let q = mark_rect(m, &v.g).intersect(zone);
+        if q.is_positive() {
+            paint_layer(&ctx, &mut self.top, std::slice::from_ref(m), &v.g, v.geo, q, k, self.live_rev, false);
+            show(&self.top, &p);
+        }
+        if let Some(m) = &self.typing {
+            let last = m.text.rsplit('\n').next().unwrap_or("");
+            if self.caret.map_or(true, |c| c.0 != self.live_rev) {
+                let wide = |s: String| Mark { text: s, ..m.clone() }.text_width();
+                self.caret = Some((self.live_rev, if last.is_empty() { 0.0 } else { wide(format!("{last}|")) - wide("|".into()) }));
+            }
+            let g = marks::mul(&v.g, &m.to_src);
+            let line = m.text.matches('\n').count() as f32;
+            let at = |x: f32, y: f32| { let (a, b) = g.at(m.pts[0][0] + x, m.pts[0][1] + y); v.to(pos2(a, b)) };
+            let b = m.bounds();
+            let pad = m.w * 0.15;
+            let (w, h) = (b.width() + pad, b.height());
+            let c = [at(-pad, 0.0), at(w, 0.0), at(w, h), at(-pad, h), at(-pad, 0.0)];
+            ui.painter().add(Shape::dashed_line(&c, Stroke::new(1.3, th.accent), 5.0, 4.0));
+            if ui.input(|i| i.time) % 1.06 < 0.6 {
+                let x = self.caret.unwrap().1 + m.w * 0.03;
+                let y = m.w * (0.12 + 1.22 * line);
+                p.line_segment([at(x, y), at(x, y + m.w)], Stroke::new(2.0, th.accent));
+            }
+            ctx.request_repaint_after_secs(0.1);
+        }
+    }
+
+    fn panel(&mut self, ui: &mut Ui, th: &Theme) {
+        let ctx = ui.ctx().clone();
+        // las letras del sistema se cargan ya, para que el primer texto salga al instante
+        static LETTERS: std::sync::Once = std::sync::Once::new();
+        LETTERS.call_once(|| { std::thread::spawn(crate::decode::fonts); });
+        let key = (self.col, self.hi, th.text, ctx.pixels_per_point().to_bits());
+        if self.samples_for != Some(key) {
+            self.samples_for = Some(key);
+            let id = Aff([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            self.samples = TOOLS[..8].iter().map(|(k, ..)| {
+                let pts = match k {
+                    Pen::Line | Pen::Arrow => vec![[8.0, 25.0, 1.0], [48.0, 7.0, 1.0]],
+                    Pen::Box | Pen::Oval => vec![[11.0, 6.0, 1.0], [45.0, 26.0, 1.0]],
+                    _ => (0..=20).map(|i| { let t = i as f32 / 20.0; [7.0 + 42.0 * t, 16.0 - (t * 6.6).sin() * 7.0 * (1.0 - t * 0.25), 1.25 - (t * std::f32::consts::PI).sin() * 0.55] }).collect(),
+                };
+                let w = match k { Pen::Pencil => 2.2, Pen::Pen => 4.0, Pen::Marker => 11.0, Pen::Brush => 8.5, Pen::Arrow => 2.6, _ => 2.4 };
+                let m = Mark { kind: *k, pts, col: if *k == Pen::Marker { self.hi } else { self.col }, op: if *k == Pen::Marker { 0.6 } else { 1.0 }, w, fill: false, text: String::new(), to_src: id };
+                ctx.load_texture("muestra", marks::layer(&[m], &id, Rect::from_min_size(Pos2::ZERO, vec2(56.0, 32.0)), 2.0 * ctx.pixels_per_point()), TextureOptions::LINEAR)
+            }).collect();
+        }
+        let gap = 7.0;
+        let full = ui.available_width();
+        let mut pick = None;
+        for (name, a, b) in [("Trazos", 0, 4), ("Formas", 4, 8), ("", 8, 10)] {
+            if name.is_empty() { ui.add_space(gap); } else { title(ui, th, name); }
+            let n = (b - a) as f32;
+            let w = (full - gap * (n - 1.0)) / n;
+            let h = if n > 2.0 { 62.0 } else { 40.0 };
+            let (r, _) = ui.allocate_exact_size(vec2(full, h), Sense::hover());
+            for i in a..b {
+                let q = Rect::from_min_size(pos2(r.left() + (i - a) as f32 * (w + gap), r.top()), vec2(w, h));
+                let rs = ui.interact(q, Id::unique(("ed-pluma", i)), Sense::click()).on_hover_text(TOOLS[i].2);
+                let on = self.tool == i;
+                let p = ui.painter();
+                p.rect(q, 11.0, if on { th.soft } else { th.hover }, Stroke::new(if on { 1.8 } else { 1.0 }, if on || rs.hovered() { th.accent } else { th.line }), StrokeKind::Inside);
+                let c = if on { th.accent } else { th.text };
+                if let Some(t) = self.samples.get(i) {
+                    p.image(t.id(), Rect::from_center_size(pos2(q.center().x, q.top() + 24.0), vec2(56.0, 32.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    p.text(pos2(q.center().x, q.bottom() - 12.0), Align2::CENTER_CENTER, TOOLS[i].1, if on { semi(11.0) } else { reg(11.0) }, c);
+                } else {
+                    let g = p.layout_no_wrap(TOOLS[i].1.into(), if on { semi(12.5) } else { reg(12.5) }, c);
+                    let x = q.center().x - (g.size().x + 24.0) / 2.0;
+                    p.text(pos2(x + 8.0, q.center().y), Align2::CENTER_CENTER, if TOOLS[i].0 == Pen::Text { ic::TEXT } else { ic::ERASER }, icon(16.0), c);
+                    p.galley(pos2(x + 24.0, q.center().y - g.size().y / 2.0), g, c);
+                }
+                if rs.clicked() {
+                    pick = Some(i);
+                }
+            }
+        }
+        if let Some(i) = pick {
+            self.end_text();
+            self.tool = i;
+        }
+        let kind = TOOLS[self.tool].0;
+        title(ui, th, match kind { Pen::Text => "Letra", Pen::Eraser => "Borrador", _ => "Trazo" });
+        let (w, op) = &mut self.set[self.tool];
+        let (lo, hi, def) = match kind { Pen::Text => (14.0, 200.0, 50.0), Pen::Marker | Pen::Brush | Pen::Eraser => (4.0, 120.0, 24.0), _ => (1.0, 60.0, 6.0) };
+        srow(ui, th, if kind == Pen::Text { "Tamaño" } else { "Grosor" }, w, lo, hi, def, |x| format!("{x:.0}"));
+        *w = w.round();
+        if kind != Pen::Eraser {
+            let mut pct = *op * 100.0;
+            srow(ui, th, "Opacidad", &mut pct, 5.0, 100.0, if kind == Pen::Marker { 40.0 } else { 100.0 }, |x| format!("{x:.0} %"));
+            *op = pct.round() / 100.0;
+        }
+        if matches!(kind, Pen::Box | Pen::Oval) {
+            if let Some(i) = crate::viewer::segs(ui, th, "ed-relleno", &["Contorno", "Relleno"], self.fill as usize) {
+                self.fill = i == 1;
+            }
+        }
+        let old = self.color();
+        if kind != Pen::Eraser {
+            title(ui, th, "Color");
+            let mut c = old;
+            let w = full / 8.0;
+            let (r, _) = ui.allocate_exact_size(vec2(full, w * 2.0), Sense::hover());
+            for (i, x) in COLORS.iter().enumerate() {
+                let q = pos2(r.left() + w * ((i % 8) as f32 + 0.5), r.top() + w * ((i / 8) as f32 + 0.5));
+                let k = Color32::from_rgb((x >> 16) as u8, (x >> 8) as u8, *x as u8);
+                let rs = ui.interact(Rect::from_center_size(q, Vec2::splat(w)), Id::unique(("ed-color", i)), Sense::click());
+                let rad = w * 0.36;
+                ui.painter().circle(q, rad, k, Stroke::new(1.0, th.line));
+                if old == k {
+                    ui.painter().circle_stroke(q, rad + 3.0, Stroke::new(2.0, th.accent));
+                } else if rs.hovered() {
+                    ui.painter().circle_stroke(q, rad + 2.0, Stroke::new(1.2, th.accent));
+                }
+                if rs.clicked() {
+                    c = k;
+                }
+            }
+            ui.add_space(8.0);
+            // todos los tonos: de izquierda a derecha el color, de arriba abajo de claro a oscuro
+            let (r, rs) = ui.allocate_exact_size(vec2(full, 58.0), Sense::click_and_drag());
+            let tone = |x: f32, y: f32| -> Color32 {
+                let (s, v) = if y < 0.5 { (0.12 + y * 1.76, 1.0) } else { (1.0, 1.0 - (y - 0.5) * 1.7) };
+                ecolor::Hsva::new(x.clamp(0.0, 0.999), s, v, 1.0).into()
+            };
+            let mut m = Mesh::default();
+            let (nx, ny) = (36u32, 10u32);
+            for j in 0..=ny {
+                for i in 0..=nx {
+                    let (x, y) = (i as f32 / nx as f32, j as f32 / ny as f32);
+                    m.colored_vertex(r.min + vec2(x * r.width(), y * r.height()), tone(x, y));
+                    if i < nx && j < ny {
+                        let a = j * (nx + 1) + i;
+                        m.add_triangle(a, a + 1, a + nx + 1);
+                        m.add_triangle(a + 1, a + nx + 2, a + nx + 1);
+                    }
+                }
+            }
+            ui.painter().add(Shape::mesh(m));
+            ui.painter().rect_stroke(r.expand(2.0), 7.0, Stroke::new(4.0, th.pop), StrokeKind::Middle); // esquinas suaves
+            if let Some(p) = rs.interact_pointer_pos().filter(|_| rs.is_pointer_button_down_on() || rs.clicked()) {
+                let q = r.clamp(p);
+                c = tone((q.x - r.left()) / r.width(), (q.y - r.top()) / r.height());
+                ui.painter().circle(q, 7.0, c, Stroke::new(2.0, Color32::WHITE));
+            }
+            if c != old {
+                if kind == Pen::Marker { self.hi = c } else { self.col = c }
+            }
+        }
+        // el texto que se está escribiendo toma los cambios al momento
+        let (col, (w, op)) = (self.col, self.set[self.tool]);
+        if let Some(m) = &mut self.typing {
+            let nw = w * self.unit;
+            if m.col != col || m.op != op || m.w != nw {
+                (m.col, m.op, m.w) = (col, op, nw);
+                self.live_rev += 1;
+            }
+        }
+        ui.add_space(8.0);
+        if !self.marks.is_empty() && brow(ui, th, "ed-limpia", ic::TRASH, "Borrar todas las anotaciones") {
+            self.edit().clear();
+        }
+        ui.add_space(4.0);
+        let tip = "Rueda: acercar · Botón derecho: mover la foto";
+        ui.add(Label::new(RichText::new(tip).font(reg(11.5)).color(th.sub)).wrap());
+    }
+}
+
+/// Lo que ocupa un trazo en el cuadro tal como se ve ahora.
+fn mark_rect(m: &Mark, g: &Aff) -> Rect {
+    let (b, t) = (m.bounds(), marks::mul(g, &m.to_src));
+    let mut r = Rect::NOTHING;
+    for c in [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()] {
+        let (x, y) = t.at(c.x, c.y);
+        r.extend_with(pos2(x, y));
+    }
+    r
 }
