@@ -18,6 +18,13 @@
 - **Editor básico:** recortar, enderezar, girar, mejora automática, luz, color, nitidez, viñeta y once filtros. Guarda una copia o reemplaza el original, que va a la papelera.
 - **Aspecto:** claro, u oscuro con fondo de cristal; color, tono e intensidad a elegir.
 
+## Descargar
+
+1. Baja `liv.exe` de la [última versión](https://github.com/sooyaashiro/liv/releases/latest) y ponlo en una carpeta propia.
+2. Baja el paquete `mpv-dev-x86_64` de [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild/releases/latest), ábrelo y copia `libmpv-2.dll` a esa misma carpeta. Sin ella la galería funciona, pero no los videos ni algunos formatos de imagen.
+
+El ejecutable no lleva firma digital, así que Windows puede mostrar un aviso la primera vez.
+
 ## Privacidad
 
 El código de Liv no hace conexiones a internet: no hay cuentas, telemetría ni actualizaciones automáticas. El índice, las miniaturas y los ajustes se quedan en `%LOCALAPPDATA%\Liv`.

@@ -86,6 +86,9 @@ fn api() -> Result<&'static Api, String> {
     API.get_or_init(|| {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_owned())).unwrap_or_default();
         let dll = dir.join("libmpv-2.dll");
+        if !dll.exists() {
+            return Err("Falta libmpv-2.dll: descárgala y ponla en la misma carpeta que liv.exe".into());
+        }
         unsafe {
             let l = libloading::Library::new(&dll).map_err(|e| format!("No se pudo cargar {}: {e}", dll.display()))?;
             Api::load(Box::leak(Box::new(l))).map_err(|e| format!("libmpv incompatible: {e}"))

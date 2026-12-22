@@ -5,10 +5,12 @@ $aqui = $PSScriptRoot
 # gcc-shim: w64devkit ya trae gcc_eh dentro de libgcc y Rust la pide aparte.
 # remap-path-prefix: que el ejecutable no lleve dentro las rutas de tu equipo.
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$salida = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $aqui 'target' }
 $env:CARGO_ENCODED_RUSTFLAGS = @(
     '-L', "native=$aqui\gcc-shim",
     "--remap-path-prefix=$cargo=cargo",
-    "--remap-path-prefix=$aqui=liv"
+    "--remap-path-prefix=$aqui=liv",
+    "--remap-path-prefix=$salida=target"
 ) -join [char]0x1f
 Push-Location $aqui
 try {
