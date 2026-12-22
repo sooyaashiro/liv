@@ -6,7 +6,7 @@
 
 | Modo oscuro | Editor |
 | --- | --- |
-| ![La galería en modo oscuro](capturas/oscuro.jpg) | ![El editor con sus filtros](capturas/editor.jpg) |
+| ![La galería en modo oscuro](capturas/oscuro.jpg) | ![El editor, dibujando sobre una foto](capturas/editor.jpg) |
 
 *Las imágenes de las capturas son dibujos generados para las pruebas.*
 
