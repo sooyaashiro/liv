@@ -134,7 +134,7 @@ pub struct Viewer {
     pub tab: Option<u8>,
     pub copy_image: bool,
     /// altura de subtítulos enviada al motor (suben mientras se ve la barra)
-    subpos: i32,
+    subpos: f32,
     pics: Option<Pics>,
     keys: HashMap<String, u64>,
     amb: Option<(String, TextureHandle)>,
@@ -163,8 +163,6 @@ pub struct Viewer {
     ended: bool,
     flash: Option<(&'static str, String, f64)>,
     awake: bool,
-    shader: Option<String>,
-    reapply: bool,
     fitpx: f32,
     /// se pulsó fuera de la foto (al soltar ahí mismo, sale) y cuándo fue la última salida
     out: bool,
@@ -187,7 +185,7 @@ impl Viewer {
             closing: None,
             need_load: true,
             tab: None,
-            copy_image: false, subpos: -1,
+            copy_image: false, subpos: -1.0,
             pics: None,
             keys: HashMap::new(),
             amb: None,
@@ -214,8 +212,6 @@ impl Viewer {
             ended: false,
             flash: None,
             awake: false,
-            shader: None,
-            reapply: false,
             fitpx: 1.0,
             out: false,
             out_at: now,
@@ -346,6 +342,7 @@ fn is_gif(p: &str) -> bool {
     kind_of(p) == Some(Kind::Photo)
 }
 
+const TONES: [&str; 5] = ["auto", "bt.2390", "spline", "mobius", "hable"];
 const EQ_HZ: [u32; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const EQ_PRE: [(&str, [f32; 10]); 6] = [
     ("Plano", [0.0; 10]),
@@ -359,106 +356,55 @@ const EQ_PRE: [(&str, [f32; 10]); 6] = [
 impl App {
     // ------------------------------------------------------------ ajustes del motor
 
-    pub fn apply_all_video(&self) {
-        let Some(p) = &self.player else { return };
-        let (m, s) = (&p.mpv, &self.set);
-        let q: [&str; 6] = match s.quality {
-            0 => ["bilinear", "bilinear", "bilinear", "no", "no", "no"],
-            1 => ["spline36", "bilinear", "mitchell", "yes", "yes", "no"],
-            2 => ["ewa_lanczossharp", "spline36", "mitchell", "yes", "yes", "no"],
-            _ => ["ewa_lanczos4sharpest", "ewa_lanczossharp", "ewa_robidouxsharp", "yes", "yes", "yes"],
-        };
-        for (k, v) in ["scale", "cscale", "dscale", "correct-downscaling", "sigmoid-upscaling", "linear-downscaling"].iter().zip(q) {
-            m.set(k, v);
-        }
-        m.set("deband", if s.deband && s.quality > 0 { "yes" } else { "no" });
-        m.set("tone-mapping", &s.tone);
-        m.set("hwdec", if s.hwdec { "auto-safe" } else { "no" });
-        m.set("volume", &format!("{:.0}", s.volume));
-        self.apply_subs();
-        self.apply_audio();
-        self.apply_shaders();
-    }
-
-    fn apply_subs(&self) {
-        let Some(p) = &self.player else { return };
-        let (m, s) = (&p.mpv, &self.set);
-        m.set("sub-scale", &format!("{:.2}", s.sub_scale));
-        m.set("sub-border-size", &format!("{:.1}", s.sub_border));
-        m.set("sub-color", &format!("#{:06X}", s.sub_color));
-        m.set("sub-bold", if s.sub_bold { "yes" } else { "no" });
-        m.set("sub-ass-override", if s.sub_force { "force" } else { "scale" });
-    }
-
-    fn apply_audio(&self) {
-        let Some(p) = &self.player else { return };
+    /// Los ajustes guardados, como los entiende el motor.
+    pub fn tune(&self) -> crate::video::Tune {
         let s = &self.set;
-        let mut f = vec![];
-        if s.eq_on {
-            for (hz, g) in EQ_HZ.iter().zip(s.eq) {
-                if g.abs() > 0.05 {
-                    f.push(format!("equalizer=f={hz}:t=o:w=1:g={g:.1}"));
-                }
-            }
+        crate::video::Tune {
+            quality: s.quality.min(3),
+            deband: s.deband,
+            tone: TONES.iter().position(|t| *t == s.tone).unwrap_or(0) as u8,
+            sharp: s.sharp,
+            soft: !s.hwdec,
+            adj: [0.0; 5],
+            zoom: 0.0,
+            pan: [0.0; 2],
+            rot: 0,
+            aspect: None,
+            fill: false,
+            deint: false,
+            sub_delay: 0.0,
+            delay: 0.0,
+            taste: crate::video::Taste { scale: s.sub_scale, pos: s.sub_pos, border: s.sub_border, color: s.sub_color, bold: s.sub_bold, force: s.sub_force },
+            fx: crate::video::Fx { eq: if s.eq_on { s.eq } else { [0.0; 10] }, voice: s.voice, night: s.night, level: s.normalize },
         }
-        if s.voice {
-            f.push("highpass=f=90".into());
-            f.push("equalizer=f=2500:t=o:w=1.6:g=5".into());
-        }
-        if s.night {
-            f.push("acompressor=threshold=0.06:ratio=6:attack=15:release=300:makeup=3".into());
-        }
-        if s.normalize {
-            f.push("dynaudnorm=f=250:g=15:p=0.9".into());
-        }
-        if !f.is_empty() {
-            f.push("alimiter=limit=0.97:level=0".into());
-        }
-        p.mpv.set("af", &if f.is_empty() { String::new() } else { format!("lavfi=[{}]", f.join(",")) });
     }
-
-    /// Nitidez propia (adaptada al contraste, sin halos) como sombreador de mpv, y el que elija la persona.
-    fn apply_shaders(&self) {
+    /// Pasa al motor los ajustes generales, sin tocar los de este video.
+    pub fn apply_video(&self) {
         let Some(p) = &self.player else { return };
-        p.mpv.cmd_async(&["change-list", "glsl-shaders", "clr", ""]);
-        if self.set.sharp > 0.5 {
-            let f = data_dir().join(format!("nitidez_{:.0}.glsl", self.set.sharp));
-            let src = format!(
-                "//!HOOK OUTPUT\n//!BIND HOOKED\n//!DESC Liv: nitidez adaptativa\nvec4 hook() {{\n    vec4 c = HOOKED_tex(HOOKED_pos);\n    vec3 n = HOOKED_texOff(vec2(0.0, -1.0)).rgb, s = HOOKED_texOff(vec2(0.0, 1.0)).rgb;\n    vec3 e = HOOKED_texOff(vec2(1.0, 0.0)).rgb, w = HOOKED_texOff(vec2(-1.0, 0.0)).rgb;\n    vec3 lo = min(c.rgb, min(min(n, s), min(e, w))), hi = max(c.rgb, max(max(n, s), max(e, w)));\n    vec3 amp = sqrt(clamp(min(lo, 1.0 - hi) / max(hi, vec3(1e-4)), 0.0, 1.0));\n    vec3 k = -amp * {:.4};\n    c.rgb = clamp((c.rgb + (n + s + e + w) * k) / (1.0 + 4.0 * k), 0.0, 1.0);\n    return c;\n}}\n",
-                0.02 + self.set.sharp / 100.0 * 0.18
-            );
-            if std::fs::write(&f, src).is_ok() {
-                p.mpv.cmd_async(&["change-list", "glsl-shaders", "append", f.to_str().unwrap_or("")]);
-            }
-        }
-        if let Some(s) = self.viewer.as_ref().and_then(|v| v.shader.as_ref()) {
-            p.mpv.cmd_async(&["change-list", "glsl-shaders", "append", s]);
-        }
+        let n = self.tune();
+        p.volume(self.set.volume);
+        p.tune(|t| {
+            let pos = t.taste.pos;
+            (t.quality, t.deband, t.tone, t.sharp, t.soft, t.fx) = (n.quality, n.deband, n.tone, n.sharp, n.soft, n.fx);
+            t.taste = crate::video::Taste { pos, ..n.taste };
+        });
     }
 
     fn apply_file(&self, v: &Viewer) {
         let Some(p) = &self.player else { return };
-        let m = &p.mpv;
-        for (k, x) in ["brightness", "contrast", "saturation", "gamma", "hue"].iter().zip(v.adj) {
-            m.set(k, &format!("{x:.0}"));
-        }
-        m.set("video-zoom", &format!("{:.3}", v.vz));
-        m.set("video-pan-x", &format!("{:.4}", v.vpan.x));
-        m.set("video-pan-y", &format!("{:.4}", v.vpan.y));
-        m.set("video-rotate", &(v.vrot.rem_euclid(4) * 90).to_string());
-        m.set("video-aspect-override", ["no", "16:9", "4:3", "21:9", "1:1"][v.aspect]);
-        m.set("panscan", if v.fill { "1" } else { "0" });
-        m.set("deinterlace", if v.deint { "yes" } else { "no" });
-        m.set("sub-delay", &format!("{:.2}", v.sub_delay));
-        m.set("audio-delay", &format!("{:.2}", v.aud_delay));
+        p.tune(|t| {
+            (t.adj, t.zoom, t.pan, t.rot) = (v.adj, v.vz, [v.vpan.x, v.vpan.y], v.vrot);
+            t.aspect = [None, Some(16.0 / 9.0), Some(4.0 / 3.0), Some(21.0 / 9.0), Some(1.0)][v.aspect];
+            (t.fill, t.deint, t.sub_delay, t.delay) = (v.fill, v.deint, v.sub_delay as f64, v.aud_delay as f64);
+        });
     }
 
     pub fn remember_pos(&mut self) {
         let (Some(v), Some(p)) = (&self.viewer, &self.player) else { return };
         Self::keep_pos(&mut self.set, v, p);
     }
-    fn keep_pos(set: &mut crate::settings::Settings, v: &Viewer, p: &crate::mpv::Player) {
-        if !motor(v.path()) || is_gif(v.path()) || !p.loaded || v.need_load {
+    fn keep_pos(set: &mut crate::settings::Settings, v: &Viewer, p: &crate::video::Player) {
+        if !set.remember || set.private || !motor(v.path()) || is_gif(v.path()) || !p.loaded || v.need_load {
             return;
         }
         let (Some(t), Some(d)) = (p.f("time-pos"), p.f("duration")) else { return };
@@ -481,7 +427,7 @@ impl App {
         if let Some(p) = &mut self.player {
             Self::keep_pos(&mut self.set, v, p);
             if motor(v.path()) && !motor(&v.paths[n]) {
-                p.stop();
+                p.stop(false);
             }
         }
         v.idx = n;
@@ -550,7 +496,7 @@ impl App {
         }
         if let Some(p) = &mut self.player {
             Self::keep_pos(&mut self.set, v, p);
-            p.stop();
+            p.stop(false);
         }
         if Self::fullscreen(ctx) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -578,7 +524,13 @@ impl App {
             f = d.join(format!("{name} {t} ({n}).png"));
             n += 1;
         }
-        p.mpv.cmd_async(&["screenshot-to-file", f.to_str().unwrap_or("captura.png"), if subs { "subtitles" } else { "video" }]);
+        let Some((w, h, px)) = p.shot(subs) else { return self.toast(ctx, "Aún no hay imagen que capturar", ic::WARN) };
+        // comprimir un 4K tarda: que el video no se entere
+        std::thread::spawn(move || {
+            if let Err(e) = image::save_buffer(&f, &px, w, h, image::ExtendedColorType::Rgba8) {
+                anota(&format!("captura: {e}"));
+            }
+        });
         self.toast(ctx, "Captura guardada en Imágenes\\Liv", ic::CAMERA);
     }
 
@@ -655,7 +607,7 @@ impl App {
             }
             if let Some((p, rep)) = saved {
                 self.file_saved(&p);
-                self.toast(&ctx, if rep { "Foto actualizada; la anterior está en la papelera".to_string() } else { format!("Guardada como {}", split_path(&p).1) }, ic::CHECK);
+                self.toast(&ctx, if rep { "Foto actualizada · respaldo del original creado".to_string() } else { format!("Guardada como {}", split_path(&p).1) }, ic::CHECK);
                 v.edited(p, rep);
             }
             ctx.request_repaint_after_secs(0.3);
@@ -685,10 +637,10 @@ impl App {
 
         if let Some(p) = self.player.as_ref().filter(|p| mot && p.loaded) {
             let top = 100.0 * (1.0 - 122.0 / full.height().max(200.0));
-            let want = if show && !pip { self.set.sub_pos.min(top) } else { self.set.sub_pos }.round() as i32;
+            let want = if show && !pip { self.set.sub_pos.min(top) } else { self.set.sub_pos }.round();
             if want != v.subpos {
                 v.subpos = want;
-                p.mpv.set("sub-pos", &want.to_string());
+                p.tune(|t| t.taste.pos = want);
             }
         }
         let blocked = self.menu.is_some();
@@ -901,13 +853,12 @@ impl App {
         v.fitpx = fit * ppp;
         if std::mem::take(&mut v.copy_image) {
             let (c2, p2) = (ctx.clone(), path.to_string());
+            let (tx,rx)=std::sync::mpsc::channel();
+            self.clip_rx=Some(rx);
             std::thread::spawn(move || {
-                if let Some(p) = decode::decode(std::path::Path::new(&p2), 8192) {
-                    c2.copy_image(p.img);
-                    c2.request_repaint();
-                }
+                let _=tx.send(decode::decode(std::path::Path::new(&p2),8192).map(|p|p.img));
+                c2.request_repaint();
             });
-            self.toast(&ctx, "Imagen copiada", ic::COPY);
         }
         if let Some(s) = v.slide {
             if now >= s {
@@ -931,9 +882,9 @@ impl App {
             if let Some(p) = &mut self.player {
                 v.need_load = false;
                 v.ended = false;
-                let at = if self.set.remember && !is_gif(path) { self.set.resume.get(path).copied().unwrap_or(0.0) } else { 0.0 };
-                p.mpv.set("loop-file", if is_gif(path) { "inf" } else { "no" });
-                p.mpv.set("pause", "no");
+                let at = if self.set.remember && !self.set.private && !is_gif(path) { self.set.resume.get(path).copied().unwrap_or(0.0) } else { 0.0 };
+                p.repeat(is_gif(path));
+                p.pause(false);
                 p.load(path, at as f64);
                 if at > 1.0 {
                     v.say(ic::CLOCK, format!("Continúa en {}", duracion(at as f64)), now);
@@ -942,7 +893,7 @@ impl App {
             }
         }
         let err = self.player_err.clone().or_else(|| self.player.as_ref().and_then(|p| p.error.clone().or_else(|| p.render_error())));
-        let ready = self.player.as_ref().map_or(false, |p| p.loaded && !v.need_load && p.f("dwidth").is_some() && p.f("time-pos").is_some());
+        let ready = self.player.as_ref().map_or(false, |p| p.loaded && !v.need_load && (p.f("dwidth").is_some() || p.s("vid") == "no") && p.f("time-pos").is_some());
         let sound = self.player.as_ref().map_or(false, |p| p.loaded && p.s("vid") == "no");
         if !ready || t < 1.0 {
             if let Some(m) = &mini {
@@ -973,10 +924,8 @@ impl App {
                 warm(near);
             }
         }
-        if let Some(p) = self.player.as_ref().filter(|_| v.closing.is_none() || ready) {
-            p.paint(ui.painter(), full, ready && t >= 1.0);
-        }
-        if ready && t >= 1.0 {
+        if ready && t >= 1.0 && !sound {
+            self.player.as_ref().unwrap().paint(ui.painter(), full);
         } else if sound {
             let c = full.center();
             ui.painter().circle_filled(c, 64.0, th.soft);
@@ -1028,12 +977,6 @@ impl App {
                 self.carry = Some((vec![path.to_string()], v.keys[path], 1, PointerButton::Primary));
             }
         }
-        if let Some(p) = &mut self.player {
-            if !p.av1_soft && self.set.hwdec && p.loaded && p.s("video-format") == "av1" && p.s("hwdec-current") == "no" && p.f("time-pos").map_or(false, |t| t > 0.3) {
-                p.av1_soft = true;
-                p.mpv.set("hwdec-codecs", "h264,vc1,hevc,vp8,vp9,prores,prores_raw,ffv1,dpx");
-            }
-        }
         // fin del archivo
         let p = self.player.as_ref().unwrap();
         if p.b("eof-reached") && p.loaded && !v.ended && !is_gif(path) && !v.need_load {
@@ -1049,13 +992,13 @@ impl App {
     fn toggle_play(&mut self, v: &mut Viewer, now: f64) {
         let Some(p) = &self.player else { return };
         if p.b("eof-reached") {
-            p.mpv.cmd_async(&["seek", "0", "absolute"]);
-            p.mpv.set("pause", "no");
+            p.seek(0.0);
+            p.pause(false);
             v.ended = false;
             return;
         }
         let ps = p.b("pause");
-        p.mpv.set("pause", if ps { "no" } else { "yes" });
+        p.pause(!ps);
         v.say(if ps { ic::PLAY_FILL } else { ic::PAUSE_FILL }, "", now);
     }
 
@@ -1068,8 +1011,8 @@ impl App {
     fn volume(&mut self, v: &mut Viewer, d: f32, now: f64) {
         self.set.volume = (self.set.volume + d).clamp(0.0, 200.0);
         if let Some(p) = &self.player {
-            p.mpv.set("volume", &format!("{:.0}", self.set.volume));
-            p.mpv.set("mute", "no");
+            p.volume(self.set.volume);
+            p.mute(false);
         }
         v.say(ic::VOL, format!("{:.0} %", self.set.volume), now);
     }
@@ -1360,8 +1303,7 @@ impl App {
         let msg = if part.is_some() { "Selección copiada" } else { "Texto copiado" };
         let s = part.unwrap_or_else(|| t.all());
         if !s.is_empty() {
-            ctx.copy_text(s.replace('\n', "\r\n"));
-            self.toast(ctx, msg, ic::COPY);
+            if winutil::text(&s.replace('\n', "\r\n")) {self.toast(ctx,msg,ic::COPY);} else {self.toast(ctx,"No se pudo copiar el texto",ic::WARN);}
         }
     }
 
@@ -1505,13 +1447,13 @@ impl App {
                 v.seek = Some(at);
                 if now - v.seek_sent > 0.07 {
                     v.seek_sent = now;
-                    p.mpv.cmd_async(&["seek", &format!("{at:.3}"), "absolute+keyframes"]);
+                    p.peek(at);
                 }
             }
         }
         if v.seek.is_some() && !resp.is_pointer_button_down_on() {
             if let (Some(p), Some(at)) = (&self.player, v.seek.take()) {
-                p.mpv.cmd_async(&["seek", &format!("{at:.3}"), "absolute+exact"]);
+                p.seek(at);
                 v.ended = false;
             }
         }
@@ -1542,10 +1484,10 @@ impl App {
             x += 42.0;
         }
         if !small {
-            for (id, ico, tip, d) in [("b10", ic::BACK10, "Retroceder 10 s (J)", "-10"), ("f30", ic::FWD30, "Avanzar 30 s", "30")] {
+            for (id, ico, tip, d) in [("b10", ic::BACK10, "Retroceder 10 s (J)", -10.0), ("f30", ic::FWD30, "Avanzar 30 s", 30.0)] {
                 if ibtn(ui, th, b(x, 38.0), id, ico, tip, o).clicked() {
                     if let Some(p) = &self.player {
-                        p.mpv.cmd_async(&["seek", d, "relative+exact"]);
+                        p.by(d);
                     }
                 }
                 x += 38.0;
@@ -1555,7 +1497,7 @@ impl App {
         let mute = self.player.as_ref().map_or(false, |p| p.b("mute"));
         if ibtn(ui, th, b(x, 38.0), "mut", if mute || self.set.volume < 1.0 { ic::MUTE } else { ic::VOL }, "Silenciar (M)", o).clicked() {
             if let Some(p) = &self.player {
-                p.mpv.set("mute", if mute { "no" } else { "yes" });
+                p.mute(!mute);
             }
         }
         x += 44.0;
@@ -1566,8 +1508,8 @@ impl App {
             if rs.changed() {
                 self.set.volume = vol;
                 if let Some(p) = &self.player {
-                    p.mpv.set("volume", &format!("{vol:.0}"));
-                    p.mpv.set("mute", "no");
+                    p.volume(vol);
+                    p.mute(false);
                 }
             }
             rs.on_hover_text(format!("Volumen {vol:.0} % (doble clic: 100 %)"));
@@ -1678,7 +1620,7 @@ impl App {
         title(ui, th, "Calidad de escalado");
         if let Some(i) = segs(ui, th, "q", &["Eficiente", "Media", "Alta", "Máxima"], self.set.quality as usize) {
             self.set.quality = i as u8;
-            self.apply_all_video();
+            self.apply_video();
         }
         title(ui, th, "Estilo rápido");
         for (n, a) in chips(ui, th, "est", &["Natural", "Vivo", "Cine", "Suave", "B y N"], |i| v.adj == LOOKS[i]).into_iter().map(|i| (i, LOOKS[i])) {
@@ -1696,11 +1638,11 @@ impl App {
         }
         if srow(ui, th, "Nitidez", &mut self.set.sharp, 0.0, 100.0, 0.0, |x| format!("{x:.0}")) {
             self.set.sharp = (self.set.sharp / 5.0).round() * 5.0;
-            self.apply_shaders();
+            self.apply_video();
         }
         title(ui, th, "Mejoras");
         if trow(ui, th, "Suavizar bandas en degradados", &mut self.set.deband) | trow(ui, th, "Decodificar con la gráfica", &mut self.set.hwdec) {
-            self.apply_all_video();
+            self.apply_video();
         }
         if trow(ui, th, "Desentrelazar (TV, cintas)", &mut v.deint) {
             self.apply_file(v);
@@ -1727,23 +1669,16 @@ impl App {
             self.apply_file(v);
         }
         title(ui, th, "Conversión de HDR a tu pantalla");
-        const T: [&str; 5] = ["auto", "bt.2390", "spline", "mobius", "hable"];
-        if let Some(i) = segs(ui, th, "tone", &["Auto", "BT.2390", "Spline", "Mobius", "Hable"], T.iter().position(|t| *t == self.set.tone).unwrap_or(0)) {
-            self.set.tone = T[i].into();
-            self.apply_all_video();
-        }
-        title(ui, th, "Sombreador propio (.glsl)");
-        let n = v.shader.as_ref().map(|s| format!("Quitar {}", split_path(s).1));
-        if brow(ui, th, "glsl", if n.is_some() { ic::CLOSE } else { ic::ADD }, n.as_deref().unwrap_or("Cargar uno, como Anime4K o FSRCNNX")) {
-            v.shader = if n.is_some() { None } else { rfd::FileDialog::new().add_filter("Sombreador de mpv", &["glsl", "hook"]).pick_file().and_then(|p| p.to_str().map(String::from)) };
-            v.reapply = true;
+        if let Some(i) = segs(ui, th, "tone", &["Auto", "BT.2390", "Spline", "Mobius", "Hable"], TONES.iter().position(|t| *t == self.set.tone).unwrap_or(0)) {
+            self.set.tone = TONES[i].into();
+            self.apply_video();
         }
         if brow(ui, th, "resi", ic::REFRESH, "Restablecer imagen") {
             v.adj = [0.0; 5];
             (v.vz, v.vpan, v.vrot, v.aspect, v.fill, v.deint) = (0.0, Vec2::ZERO, 0, 0, false, false);
             self.set.sharp = 0.0;
+            self.apply_video();
             self.apply_file(v);
-            self.apply_shaders();
         }
     }
 
@@ -1752,7 +1687,7 @@ impl App {
         let l = p.json("track-list");
         let none = p.s(prop) == "no" || p.s(prop).is_empty();
         if ty == "sub" && lrow(ui, th, "sub-no", "Desactivados", "", none) {
-            p.mpv.set(prop, "no");
+            p.sub(None);
         }
         for t in l.as_array().into_iter().flatten().filter(|t| t["type"] == ty) {
             let id = t["id"].as_i64().unwrap_or(0);
@@ -1769,7 +1704,7 @@ impl App {
                 d += match c { 1 => " mono", 2 => " 2.0", 6 => " 5.1", 8 => " 7.1", _ => "" };
             }
             if lrow(ui, th, &format!("{ty}{id}"), &name, &d, t["selected"].as_bool().unwrap_or(false) && !none) {
-                p.mpv.set(prop, &id.to_string());
+                pick(p, prop, id as i32);
             }
         }
     }
@@ -1777,7 +1712,7 @@ impl App {
     fn tab_audio(&mut self, ui: &mut Ui, v: &mut Viewer, th: &Theme) {
         if srow(ui, th, "Volumen", &mut self.set.volume, 0.0, 200.0, 100.0, |x| format!("{x:.0} %")) {
             if let Some(p) = &self.player {
-                p.mpv.set("volume", &format!("{:.0}", self.set.volume));
+                p.volume(self.set.volume);
             }
         }
         title(ui, th, "Pista");
@@ -1794,7 +1729,7 @@ impl App {
         let mut ch = trow(ui, th, "Activado", &mut self.set.eq_on);
         let names: Vec<&str> = EQ_PRE.iter().map(|e| e.0).collect();
         let eq = self.set.eq;
-        for i in chips(ui, th, "eqp", &names, |i| eq == EQ_PRE[i].1) {
+        if let Some(i) = chips(ui, th, "eqp", &names, |i| eq == EQ_PRE[i].1) {
             self.set.eq = EQ_PRE[i].1;
             self.set.eq_on = i > 0;
             ch = true;
@@ -1835,24 +1770,24 @@ impl App {
             ui.painter().circle_filled(*q, 4.5, th.accent.gamma_multiply(on));
         }
         if a | b | c | ch {
-            self.apply_audio();
+            self.apply_video();
         }
         title(ui, th, "Salida");
         if let Some(p) = &self.player {
-            let cur = p.mpv_device.clone();
-            let mut pick = None;
+            let cur = p.s("audio-device");
             for d in p.json("audio-device-list").as_array().into_iter().flatten() {
                 let (n, t) = (d["name"].as_str().unwrap_or(""), d["description"].as_str().unwrap_or(""));
-                if n == "auto" || n.starts_with("wasapi/") {
-                    let t = if n == "auto" { "Predeterminada de Windows" } else { t };
-                    if lrow(ui, th, n, t, "", cur == n) {
-                        p.mpv.set("audio-device", n);
-                        pick = Some(n.to_string());
-                    }
+                if lrow(ui, th, &format!("sal{n}"), if n.is_empty() { "Predeterminada de Windows" } else { t }, "", cur == n) {
+                    p.device(n);
                 }
             }
-            if let (Some(n), Some(p)) = (pick, &mut self.player) {
-                p.mpv_device = n;
+        }
+    }
+
+    pub fn add_subs(&mut self, ctx: &Context, file: &str) {
+        if let Some(p) = &self.player {
+            if !p.add_subs(file) {
+                self.toast(ctx, "Ese archivo no tiene subtítulos que se entiendan", ic::WARN);
             }
         }
     }
@@ -1865,8 +1800,8 @@ impl App {
                 .add_filter("Subtítulos", &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "ttml", "lrc", "mks"])
                 .set_directory(split_path(v.path()).0)
                 .pick_file();
-            if let (Some(f), Some(p)) = (f, &self.player) {
-                p.mpv.cmd_async(&["sub-add", f.to_str().unwrap_or(""), "select"]);
+            if let Some(f) = f {
+                self.add_subs(ui.ctx(), f.to_str().unwrap_or(""));
             }
         }
         title(ui, th, "Sincronía");
@@ -1895,7 +1830,7 @@ impl App {
         ch |= trow(ui, th, "Negrita", &mut self.set.sub_bold);
         ch |= trow(ui, th, "Imponer mi estilo a los ASS", &mut self.set.sub_force);
         if ch {
-            self.apply_subs();
+            self.apply_video();
         }
     }
 
@@ -1904,12 +1839,12 @@ impl App {
         let mut sp = p.f("speed").unwrap_or(1.0) as f32;
         title(ui, th, "Velocidad");
         if srow(ui, th, "Conserva el tono de voz", &mut sp, 0.25, 4.0, 1.0, |x| format!("{x:.2}×")) {
-            p.mpv.set("speed", &format!("{:.2}", (sp * 20.0).round() / 20.0));
+            p.speed(((sp * 20.0).round() / 20.0) as f64);
         }
         title(ui, th, "Repetir");
         let lf = p.s("loop-file");
         if let Some(i) = segs(ui, th, "loop", &["No", "Este archivo"], !["no", ""].contains(&lf) as usize) {
-            p.mpv.set("loop-file", if i == 1 { "inf" } else { "no" });
+            p.repeat(i == 1);
         }
         ui.add_space(6.0);
         let s = match (p.f("ab-loop-a"), p.f("ab-loop-b")) {
@@ -1918,7 +1853,7 @@ impl App {
             (Some(a), Some(b)) => format!("Repite {} – {} · quitar (A)", duracion(a), duracion(b)),
         };
         if brow(ui, th, "ab", ic::REPEAT1, &s) {
-            p.mpv.cmd_async(&["ab-loop"]);
+            p.ab();
         }
         let ch = p.json("chapter-list");
         let cs = ch.as_array().cloned().unwrap_or_default();
@@ -1928,7 +1863,7 @@ impl App {
             for (i, c) in cs.iter().enumerate() {
                 let t = c["title"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or(format!("Capítulo {}", i + 1));
                 if lrow(ui, th, &format!("ch{i}"), &t, &duracion(c["time"].as_f64().unwrap_or(0.0)), cur == i as i64) {
-                    p.mpv.set("chapter", &i.to_string());
+                    p.chapter(i);
                 }
             }
         }
@@ -1938,10 +1873,10 @@ impl App {
         trow(ui, th, "Continuar donde lo dejé", &mut self.set.remember);
         title(ui, th, "Cuadro a cuadro");
         if brow(ui, th, "fr1", ic::RIGHT, "Avanzar un cuadro (.)") {
-            self.player.as_ref().unwrap().mpv.cmd_async(&["frame-step"]);
+            self.player.as_ref().unwrap().step(1);
         }
         if brow(ui, th, "fr0", ic::LEFT, "Retroceder un cuadro (,)") {
-            self.player.as_ref().unwrap().mpv.cmd_async(&["frame-back-step"]);
+            self.player.as_ref().unwrap().step(-1);
         }
         let _ = (v, now);
     }
@@ -1972,7 +1907,7 @@ impl App {
         if let Some(s) = ap["samplerate"].as_i64() {
             add("Muestreo", format!("{:.1} kHz  ·  {}  ·  {}", s as f64 / 1000.0, st(&ap["hr-channels"]), st(&ap["format"])));
         }
-        add("Cuadros perdidos", format!("{} al mostrar  ·  {} al decodificar", p.s("frame-drop-count"), p.s("decoder-frame-drop-count")));
+        add("Cuadros perdidos", p.s("frame-drop-count").into());
         add("Contenedor", p.s("file-format").to_uppercase());
         App::detail_rows(ui, th, &r);
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, th.line));
@@ -1981,22 +1916,14 @@ impl App {
 
     // ------------------------------------------------------------ teclado
 
-    fn viewer_keys(&mut self, ui: &Ui, v: &mut Viewer, mot: bool, path: &str, now: f64, fs: bool) {
+    fn viewer_keys(&mut self, ui: &Ui, v: &mut Viewer, mot: bool, path: &str, now: f64, _fs: bool) {
         let ctx = ui.ctx().clone();
         let k = |k: Key| ui.input(|i| i.key_pressed(k));
         let m = ui.input(|i| i.modifiers);
-        if std::mem::take(&mut v.reapply) {
-            // necesita el visor guardado para leer el sombreador
-            let s = v.shader.clone();
-            self.apply_shaders();
-            if let (Some(p), Some(s)) = (&self.player, s) {
-                p.mpv.cmd_async(&["change-list", "glsl-shaders", "append", &s]);
-            }
-        }
         if k(Key::Escape) {
             return self.step_out(&ctx, v, now);
         }
-        if k(Key::F) || k(Key::F11) {
+        if m.is_none() && ui.input(|i|i.events.iter().any(|e|matches!(e,Event::Key{key:Key::F,pressed:true,repeat:false,modifiers,..} if modifiers.is_none()))) {
             Self::toggle_full(&ctx);
         }
         if k(Key::PageDown) || k(Key::N) {
@@ -2014,7 +1941,7 @@ impl App {
         if k(Key::I) {
             v.tab = if v.tab == Some(4) { None } else { Some(4) };
         }
-        if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) {
+        if crate::app::path_key(ui){return self.act(&ctx,Act::CopyPath,vec![path.into()]);} else if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) {
             if v.reading.is_some() {
                 return self.copy_read(&ctx, v);
             }
@@ -2094,7 +2021,7 @@ impl App {
         let pos = p.f("time-pos").unwrap_or(0.0);
         let mut say = None;
         let mut rel = |s: f64| {
-            p.mpv.cmd_async(&["seek", &s.to_string(), "relative+exact"]);
+            p.by(s);
             say = Some((if s < 0.0 { ic::PREV } else { ic::NEXT }, format!("{s:+.0} s  ·  {}", duracion((pos + s).max(0.0)))));
         };
         let d = if m.shift { 1.0 } else if m.command { 60.0 } else { 5.0 };
@@ -2111,38 +2038,38 @@ impl App {
             rel(10.0);
         }
         if k(Key::Home) {
-            p.mpv.cmd_async(&["seek", "0", "absolute"]);
+            p.seek(0.0);
         }
         for (i, key) in [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].into_iter().enumerate() {
             if k(key) {
-                p.mpv.cmd_async(&["seek", &(i * 10).to_string(), "absolute-percent+exact"]);
+                p.part(i as f64 / 10.0);
             }
         }
         for (key, f) in [(Key::CloseBracket, 0.1), (Key::OpenBracket, -0.1)] {
             if k(key) {
                 let s = ((sp + f) * 10.0).round() / 10.0;
                 let s = s.clamp(0.2, 4.0);
-                p.mpv.set("speed", &s.to_string());
+                p.speed(s);
                 say = Some((ic::SPEED, format!("{s:.1}×").replace('.', ",")));
             }
         }
         if k(Key::Backspace) {
-            p.mpv.set("speed", "1");
+            p.speed(1.0);
             say = Some((ic::SPEED, "Normal".into()));
         }
         if k(Key::Period) {
-            p.mpv.cmd_async(&["frame-step"]);
+            p.step(1);
         }
         if k(Key::Comma) {
-            p.mpv.cmd_async(&["frame-back-step"]);
+            p.step(-1);
         }
         if k(Key::M) {
             let on = p.b("mute");
-            p.mpv.set("mute", if on { "no" } else { "yes" });
+            p.mute(!on);
             say = Some((if on { ic::VOL } else { ic::MUTE }, if on { "Con sonido".into() } else { "Silencio".into() }));
         }
         if k(Key::A) {
-            p.mpv.cmd_async(&["ab-loop"]);
+            p.ab();
             say = Some((ic::REPEAT1, match (p.f("ab-loop-a"), p.f("ab-loop-b")) {
                 (None, _) => "Inicio A marcado".into(),
                 (Some(_), None) => "Repitiendo A–B".into(),
@@ -2168,12 +2095,12 @@ impl App {
                 };
                 match nx {
                     Some(i) => {
-                        p.mpv.set(prop, &ids[i].0.to_string());
+                        pick(p, prop, ids[i].0 as i32);
                         say = Some((ico, format!("{} ({}/{})", if ids[i].1.is_empty() { "Pista" } else { &ids[i].1 }, i + 1, ids.len())));
                     }
                     None => {
                         if ty == "sub" {
-                            p.mpv.set(prop, "no");
+                            p.sub(None);
                         }
                         say = Some((ico, if ids.is_empty() { "No hay pistas".into() } else { "Sin subtítulos".into() }));
                     }
@@ -2184,6 +2111,10 @@ impl App {
             v.say(i, s, now);
         }
     }
+}
+
+fn pick(p: &crate::video::Player, prop: &str, id: i32) {
+    if prop == "sid" { p.sub(Some(id)) } else { p.sound(id) }
 }
 
 const LOOKS: [[f32; 5]; 5] = [[0.0; 5], [0.0, 8.0, 28.0, 0.0, 0.0], [-2.0, 12.0, -8.0, -4.0, 0.0], [4.0, -10.0, -6.0, 6.0, 0.0], [0.0, 6.0, -100.0, 0.0, 0.0]];

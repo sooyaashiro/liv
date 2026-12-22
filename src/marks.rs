@@ -6,6 +6,7 @@ use eframe::egui::{pos2, Color32, ColorImage, Pos2, Rect};
 use resvg::{tiny_skia::*, usvg};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub enum Kind {
     Pencil,
     Pen,
@@ -86,10 +87,12 @@ fn outline(k: Kind, r: Rect) -> Vec<Vec<Pos2>> {
 }
 
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Mark {
     pub kind: Kind,
     /// x, y y cuánto aprieta el trazo ahí (1 = normal)
     pub pts: Vec<[f32; 3]>,
+    #[serde(with="rgba")]
     pub col: Color32,
     pub op: f32,
     /// grosor, o alto de la letra
@@ -405,7 +408,7 @@ mod tests {
             // la goma toca justo donde hay tinta, y nada se sale de la zona declarada
             let b = m.bounds();
             let (mut ink, mut hit) = (0, 0);
-            for (n, c) in i.pixels().iter().enumerate().filter(|c| c.1.a() > 200) {
+            for (n, _) in i.pixels().iter().enumerate().filter(|c| c.1.a() > 200) {
                 let q = pos2((n % 200) as f32 + 0.5, (n / 200) as f32 + 0.5);
                 assert!(b.contains(q), "{k:?} fuera de su zona en {q:?}");
                 ink += 1;
@@ -421,5 +424,15 @@ mod tests {
         }
         let t = mark(Kind::Text, &[[10.0, 10.0, 1.0]]);
         assert!(t.bounds().width() > 25.0, "{:?}", t.bounds());
+    }
+}
+
+mod rgba{
+    use super::Color32;
+    use serde::{Serialize,Deserialize};
+    pub fn serialize<S:serde::Serializer>(c:&Color32,s:S)->Result<S::Ok,S::Error>{c.to_array().serialize(s)}
+    pub fn deserialize<'de,D:serde::Deserializer<'de>>(d:D)->Result<Color32,D::Error>{
+        let [r,g,b,a]=<[u8;4]>::deserialize(d)?;
+        Ok(Color32::from_rgba_premultiplied(r,g,b,a))
     }
 }

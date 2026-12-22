@@ -102,7 +102,7 @@ pub fn copy_files(paths: &[String]) -> bool {
         let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, head + list.len() * 2) else { return false };
         let p = GlobalLock(h) as *mut u8;
         if p.is_null() {
-            return false;
+            let _=GlobalFree(Some(h));return false;
         }
         let d = DROPFILES { pFiles: head as u32, fWide: true.into(), ..Default::default() };
         std::ptr::write_unaligned(p as *mut DROPFILES, d);
@@ -112,9 +112,9 @@ pub fn copy_files(paths: &[String]) -> bool {
             let _ = GlobalFree(Some(h));
             return false;
         }
-        let _ = EmptyClipboard();
-        let ok = SetClipboardData(15, Some(HANDLE(h.0))).is_ok();
+        let ok = EmptyClipboard().is_ok() && SetClipboardData(15, Some(HANDLE(h.0))).is_ok();
         let _ = CloseClipboard();
+        if !ok {let _=GlobalFree(Some(h));}
         ok
     }
 }
@@ -299,4 +299,60 @@ mod tests {
         assert!(f.iter().all(|p| std::path::Path::new(p).exists()), "copiar no debe quitar los originales");
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+// Windows toma la propiedad del bloque únicamente si SetClipboardData tiene éxito.
+fn publish(fmt:u32, bytes:&[u8]) -> bool {
+    unsafe {
+        let Some(owner)=hwnd() else {return false};
+        let Ok(h)=GlobalAlloc(GMEM_MOVEABLE,bytes.len()) else {return false};
+        let dst=GlobalLock(h) as *mut u8;
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(),dst,bytes.len());
+            let _=GlobalUnlock(h);
+            for _ in 0..5 {
+                if OpenClipboard(Some(owner)).is_ok(){
+                    let ok=EmptyClipboard().is_ok() && SetClipboardData(fmt,Some(HANDLE(h.0))).is_ok();
+                    let _=CloseClipboard();
+                    if ok{return true}
+                    break
+                }
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+        }
+        let _=GlobalFree(Some(h));
+        false
+    }
+}
+pub fn text(s:&str)->bool {
+    !s.is_empty() && publish(13,&s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>())
+}
+pub fn pasted()->Option<String>{
+    unsafe{
+        OpenClipboard(hwnd()).ok()?;
+        let s=GetClipboardData(13).ok().and_then(|v|{
+            let h=HGLOBAL(v.0);
+            let n=GlobalSize(h)/2;
+            if n>16_000_000{return None}
+            let ptr=GlobalLock(h) as *const u16;
+            if ptr.is_null(){return None}
+            let a=std::slice::from_raw_parts(ptr,n);
+            let t=String::from_utf16_lossy(&a[..a.iter().position(|&c|c==0).unwrap_or(n)]);
+            let _=GlobalUnlock(h);
+            Some(t)
+        });
+        let _=CloseClipboard();
+        s
+    }
+}
+pub fn image(img:&eframe::egui::ColorImage)->bool{
+    let [w,h]=img.resolution();
+    let mut out=Vec::with_capacity(124+w*h*4);
+    // BITMAPV5HEADER, BGRA con máscara alfa, de arriba abajo
+    for word in [124u32,w as u32,(-(h as i32)) as u32,0x200001,3,(w*h*4) as u32,0,0,0,0,0xff0000,0xff00,0xff,0xff000000,0x73524742]{
+        out.extend(word.to_le_bytes());
+    }
+    out.resize(124,0); out[108]=4;
+    for c in img.pixels(){let [r,g,b,a]=c.to_srgba_unmultiplied();out.extend([b,g,r,a]);}
+    publish(17,&out)
 }

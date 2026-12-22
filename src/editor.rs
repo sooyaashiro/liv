@@ -284,6 +284,11 @@ impl App {
         if !blocked && e.ink.typing.is_some() {
             e.ink.keys(ui);
         } else if !blocked {
+            let (save_project,restore)=ui.input_mut(|i|(i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::S),i.consume_key(Modifiers::COMMAND,Key::O)));
+            if save_project||restore{
+                let res=e.project(restore);
+                match res{Ok(msg)=>self.toast(&ctx,msg,ic::CHECK),Err(err)=>self.toast(&ctx,err.to_string(),ic::WARN)}
+            }
             let (z, y, s) = ui.input_mut(|i| {
                 let y = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | i.consume_key(Modifiers::COMMAND, Key::Y);
                 (i.consume_key(Modifiers::COMMAND, Key::Z), y, i.consume_key(Modifiers::COMMAND, Key::S))
@@ -600,7 +605,7 @@ impl App {
         // guardar
         ui.painter().hline(r.left() + 1.0..=r.right(), r.bottom() - foot, Stroke::new(1.0, th.line));
         let on = e.dirty();
-        let mut big = |ui: &mut Ui, y: f32, id: &str, ico: &str, s: &str, fill: bool, tip: &str| {
+        let big = |ui: &mut Ui, y: f32, id: &str, ico: &str, s: &str, fill: bool, tip: &str| {
             let q = Rect::from_min_size(pos2(r.left() + 16.0, y), vec2(r.width() - 32.0, 38.0));
             let rs = ui.interact(q, Id::unique(id), if on { Sense::click() } else { Sense::hover() });
             let p = ui.painter();
@@ -1318,4 +1323,34 @@ fn mark_rect(m: &Mark, g: &Aff) -> Rect {
         r.extend_with(pos2(x, y));
     }
     r
+}
+
+impl Editor {
+    fn project(&mut self,restore:bool)->std::io::Result<&'static str>{
+        let d=crate::model::data_dir().join("Proyectos");
+        std::fs::create_dir_all(&d)?;
+        let f=d.join(format!("{:016x}.json",crate::model::hash_full(&self.path)));
+        let meta=std::fs::metadata(&self.path)?;
+        let id=(meta.len(),meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
+        if restore{
+            let (stamp,p,marks):((u64,u64),Params,Vec<Mark>)=serde_json::from_slice(&std::fs::read(f)?)?;
+            if stamp!=id||p.rot>3||p.fil>11||p.crop[2]<=p.crop[0]||p.crop[3]<=p.crop[1]||marks.iter().any(|m|m.pts.is_empty()){
+                return Err(std::io::Error::other("El proyecto no corresponde a esta versión de la foto"))
+            }
+            self.p=p;self.ink.set(Arc::new(marks));self.snap=true;self.aspect=0;
+            Ok("Proyecto recuperado · Ctrl+Z para volver")
+        }else{
+            let tmp=f.with_extension(format!("{}.tmp",std::process::id()));
+            std::fs::write(&tmp,serde_json::to_vec(&(id,self.p,&*self.ink.marks))?)?;
+            std::fs::rename(tmp,f)?;
+            Ok("Proyecto guardado · Ctrl+O para recuperar")
+        }
+    }
+}
+
+#[test] fn proyecto_con_trazo(){
+    let a=Mark{kind:crate::marks::Kind::Pencil,pts:vec![[0.,2.,1.],[4.,3.,1.]],col:Color32::RED,op:1.,w:3.,fill:false,text:"ñ".into(),to_src:crate::edit::Aff([1.,0.,0.,0.,1.,0.])};
+    let data=serde_json::to_vec(&(Params::default(),vec![a])).unwrap();
+    let (p,m):(Params,Vec<Mark>)=serde_json::from_slice(&data).unwrap();
+    assert_eq!(m[0].col,Color32::RED);assert_eq!(m[0].text,"ñ");assert_eq!(p,Params::default());
 }

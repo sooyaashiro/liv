@@ -1,6 +1,6 @@
 //! Lectura mínima de cabeceras: dimensiones, orientación, fecha y datos de cámara.
 use crate::model::*;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Default, Clone, Debug)]
@@ -8,12 +8,16 @@ pub struct Meta {
     pub w: u32,
     pub h: u32,
     pub date: Option<i64>,
+    pub dur: f32,
 }
 
 impl Meta {
     pub fn apply(&self, it: &mut Item) {
         if self.w > 0 && it.w == 0 {
             (it.w, it.h) = (self.w, self.h);
+        }
+        if self.dur > 0.0 && it.dur == 0.0 {
+            it.dur = self.dur;
         }
         if let Some(d) = self.date {
             it.date = d;
@@ -58,6 +62,143 @@ pub fn probe(path: &Path, _name: &str) -> Meta {
     }
     m.date = ex.and_then(|e| e.date);
     m
+}
+
+/// Medidas y duración de un video, leyendo sólo su cabecera: ni se decodifica ni se carga FFmpeg.
+/// Lo que no se entienda queda en cero, y se sabrá al hacer la miniatura.
+pub fn video(path: &Path) -> Meta {
+    std::fs::File::open(path).ok().and_then(|f| video_size(std::io::BufReader::with_capacity(4096, f))).unwrap_or_default()
+}
+
+fn video_size<R: Read + Seek>(mut f: R) -> Option<Meta> {
+    let mut b = [0u8; 72];
+    f.read_exact(&mut b).ok()?;
+    let le = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    if &b[..4] == b"RIFF" && &b[8..12] == b"AVI " && &b[24..28] == b"avih" {
+        let (us, n) = (le(32) as f64, le(48) as f64);
+        return Some(Meta { w: le(64), h: le(68), dur: (us * n / 1e6) as f32, date: None }).filter(|m| sane(m.w, m.h));
+    }
+    if b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return mkv(&mut f);
+    }
+    if [b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip"].iter().any(|t| &b[4..8] == *t) {
+        let end = f.seek(SeekFrom::End(0)).ok()?;
+        let mut m = Meta::default();
+        mp4(&mut f, 0, end, 0, &mut m)?;
+        return Some(m).filter(|m| m.w > 0);
+    }
+    None
+}
+fn sane(w: u32, h: u32) -> bool {
+    (1..=16384).contains(&w) && (1..=16384).contains(&h)
+}
+
+/// Recorre las cajas de un MP4/MOV/3GP hasta dar con la pista de imagen.
+fn mp4<R: Read + Seek>(f: &mut R, mut at: u64, end: u64, depth: u8, m: &mut Meta) -> Option<()> {
+    let be = |b: &[u8]| b.iter().fold(0u64, |n, x| n << 8 | *x as u64);
+    for _ in 0..400 {
+        if m.w > 0 || at + 8 > end {
+            break;
+        }
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut h = [0u8; 16];
+        f.read_exact(&mut h[..8]).ok()?;
+        let (mut n, mut head) = (be(&h[..4]), 8);
+        if n == 1 {
+            f.read_exact(&mut h[8..]).ok()?;
+            (n, head) = (be(&h[8..]), 16);
+        } else if n == 0 {
+            n = end - at;
+        }
+        if n < head || n > end - at {
+            break;
+        }
+        match &h[4..8] {
+            b"moov" if depth == 0 => {
+                mp4(f, at + head, at + n, 1, m)?;
+                break;
+            }
+            b"trak" if depth == 1 => mp4(f, at + head, at + n, 2, m)?,
+            b"mvhd" if depth == 1 => {
+                let mut b = [0u8; 32];
+                f.read_exact(&mut b).ok()?;
+                let (scale, d) = if b[0] == 1 { (be(&b[20..24]), be(&b[24..32])) } else { (be(&b[12..16]), be(&b[16..20])) };
+                if scale > 0 && d < u32::MAX as u64 * scale.min(1000) {
+                    m.dur = (d as f64 / scale as f64) as f32;
+                }
+            }
+            b"tkhd" if depth == 2 => {
+                let mut b = [0u8; 96];
+                let k = (n - head).min(96) as usize;
+                f.read_exact(&mut b[..k]).ok()?;
+                let p = if b[0] == 1 { 52 } else { 40 }; // matriz de giro; detrás, ancho y alto
+                if k >= p + 44 {
+                    let (w, h) = (be(&b[p + 36..p + 38]) as u32, be(&b[p + 40..p + 42]) as u32);
+                    let turned = be(&b[p..p + 4]) == 0 && be(&b[p + 4..p + 8]) != 0;
+                    if sane(w, h) {
+                        (m.w, m.h) = if turned { (h, w) } else { (w, h) };
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += n;
+    }
+    Some(())
+}
+
+/// Lo mismo en Matroska y WebM: basta el principio del archivo.
+fn mkv<R: Read + Seek>(f: &mut R) -> Option<Meta> {
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut b = vec![];
+    f.take(256 << 10).read_to_end(&mut b).ok()?;
+    // número de largo variable: (valor, bytes)
+    fn var(b: &[u8], p: usize, id: bool) -> Option<(u64, usize)> {
+        let x = *b.get(p)?;
+        let n = x.leading_zeros() as usize + 1;
+        let s = b.get(p..p + n).filter(|_| n <= 8)?;
+        let v = s.iter().fold(0u64, |v, x| v << 8 | *x as u64);
+        Some((if id { v } else { v & !(1u64.checked_shl(7 * n as u32)?) }, n))
+    }
+    fn walk(b: &[u8], mut p: usize, end: usize, m: &mut Meta, v: &mut [f64; 6]) -> Option<()> {
+        while p < end {
+            let (id, n) = var(b, p, true)?;
+            let (len, k) = var(b, p + n, false)?;
+            let a = p + n + k;
+            let z = a.saturating_add(len as usize).min(end);
+            let d = b.get(a..z.min(b.len()))?;
+            let num = || d.iter().take(8).fold(0u64, |n, x| n << 8 | *x as u64) as f64;
+            match id {
+                0x1853_8067 | 0x1549_a966 | 0x1654_ae6b => walk(b, a, z, m, v)?,
+                0xae => {
+                    v[2..].fill(0.0);
+                    walk(b, a, z, m, v)?;
+                    let (w, h) = if v[4] > 0.0 && v[5] > 0.0 { (v[4], v[5]) } else { (v[2], v[3]) };
+                    // la proporción mostrada puede venir sin ser píxeles; el alto manda
+                    let (w, h) = if v[3] > 0.0 { ((v[3] * w / h).round() as u32, v[3] as u32) } else { (0, 0) };
+                    if sane(w, h) {
+                        (m.w, m.h) = (w, h);
+                        return None;
+                    }
+                }
+                0xe0 => walk(b, a, z, m, v)?,
+                0x2a_d7b1 => v[0] = num(),
+                0x4489 => v[1] = match d.len() { 4 => f32::from_be_bytes(d.try_into().ok()?) as f64, 8 => f64::from_be_bytes(d.try_into().ok()?), _ => 0.0 },
+                0xb0 => v[2] = num(),
+                0xba => v[3] = num(),
+                0x54b0 => v[4] = num(),
+                0x54ba => v[5] = num(),
+                0x1f43_b675 => return None,
+                _ => {}
+            }
+            p = z;
+        }
+        Some(())
+    }
+    let (mut m, mut v) = (Meta::default(), [1e6, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let _ = walk(&b, 0, usize::MAX, &mut m, &mut v);
+    m.dur = (v[0] * v[1] / 1e9) as f32;
+    Some(m).filter(|m| m.w > 0)
 }
 
 pub fn read_exif(path: &Path) -> Option<Exif> {

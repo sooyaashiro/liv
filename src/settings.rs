@@ -4,6 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
+    pub private: bool,
+    pub quota:u32,
+    pub roots:Vec<String>,
+    pub albums:BTreeSet<String>,
+    pub hotkeys:[u8;3],
     pub theme: u8, // 0 sistema, 1 claro, 2 oscuro
     /// color: giro de tono y fuerza respecto al lavanda
     pub hue: f32,
@@ -58,7 +63,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            theme: 0,
+            private:false, quota:2048, roots:vec![],albums:Default::default(),hotkeys:[11,6,8],theme: 0,
             tile: 210.0,
             layout: 0,
             group: 0,
@@ -104,6 +109,8 @@ impl Default for Settings {
     }
 }
 
+static LAST:std::sync::Mutex<Option<serde_json::Value>>=std::sync::Mutex::new(None);
+pub static FAILED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 impl Settings {
     pub fn load() -> Settings {
         let mut s: Settings = std::fs::read(crate::model::data_dir().join("ajustes.json"))
@@ -121,15 +128,50 @@ impl Settings {
             s.one_click = true;
             s.ver = 3;
         }
+
+        s.quota=s.quota.clamp(64,32768);
+        *LAST.lock().unwrap()=serde_json::to_value(&s).ok();
         s
     }
     pub fn save(&self) {
-        let f = crate::model::data_dir().join("ajustes.json");
-        let tmp = f.with_extension("tmp");
-        if let Ok(b) = serde_json::to_vec_pretty(self) {
-            if std::fs::write(&tmp, b).is_ok() {
-                let _ = std::fs::rename(tmp, f);
+        if self.write_locked().is_err(){
+            FAILED.store(true,std::sync::atomic::Ordering::Relaxed);
+            crate::model::anota("No se pudieron guardar los ajustes");
+        }
+    }
+    fn write_locked(&self)->std::io::Result<()>{
+        let mut last=LAST.lock().unwrap();
+        let f=crate::model::data_dir().join("ajustes.json");
+        let lock=std::fs::File::options().create(true).truncate(false).read(true).write(true).open(f.with_extension("lock"))?;
+        lock.lock()?;
+        let cur=serde_json::to_value(self)?;
+        let mut out=cur.clone();
+        if let Some(base)=last.as_ref(){
+            if f.exists(){
+                let other:serde_json::Value=serde_json::from_slice(&std::fs::read(&f)?)?;
+                for (k,v) in cur.as_object().unwrap(){
+                    if other.get(k).is_none(){continue}
+                    if v==&base[k]{out[k]=other[k].clone();}
+                    else if k=="favorites" || k=="albums" || k=="hidden" {
+                        let mut vals=other[k].as_array().cloned().unwrap_or_default();
+                        if let (Some(old),Some(now))=(base[k].as_array(),v.as_array()){
+                            vals.retain(|s|!old.contains(s)||now.contains(s));
+                            for val in now {if !old.contains(val)&&!vals.contains(val){vals.push(val.clone());}}
+                            out[k]=vals.into();
+                        }
+                    } else if k=="resume" && !self.resume.is_empty(){
+                        if let Some(map)=other[k].as_object(){
+                            for (path,t) in map{if base[k][path]==v[path]{out[k][path]=t.clone();}}
+                            if let Some(old)=base[k].as_object(){for path in old.keys(){if !map.contains_key(path)&&base[k][path]==v[path]{out[k].as_object_mut().unwrap().remove(path);}}}
+                        }
+                    }
+                }
             }
         }
+        let tmp=f.with_extension(format!("{}.tmp",std::process::id()));
+        std::fs::write(&tmp,serde_json::to_vec_pretty(&out)?)?;
+        std::fs::rename(tmp,f)?;
+        *last=Some(cur);
+        Ok(())
     }
 }

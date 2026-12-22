@@ -1117,7 +1117,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "liv"
-version = "0.1.4"
+version = "0.3.2"
 dependencies = [
  "eframe",
  "egui_glow",
@@ -1125,7 +1125,6 @@ dependencies = [
  "image",
  "imagesize 0.15.0",
  "jpeg-encoder",
- "libloading",
  "memmap2",
  "notify",
  "resvg",
@@ -1134,6 +1133,7 @@ dependencies = [
  "serde_json",
  "windows",
  "windows-core",
+ "windows-numerics",
  "zune-jpeg 0.5.17",
 ]
 

@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Liv: galería de fotos y videos de toda la PC con reproductor propio sobre libmpv.
+//! Liv: galería de fotos y videos de toda la PC con reproductor propio sobre FFmpeg y Direct3D.
 mod app;
 mod decode;
 mod drag;
@@ -8,7 +8,6 @@ mod editor;
 mod layout;
 mod marks;
 mod model;
-mod mpv;
 mod ocr;
 mod preview;
 mod probe;
@@ -16,6 +15,7 @@ mod scan;
 mod settings;
 mod theme;
 mod thumbs;
+mod video;
 mod viewer;
 mod winutil;
 

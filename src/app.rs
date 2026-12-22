@@ -6,7 +6,7 @@ use crate::settings::Settings;
 use crate::theme::{self, ic, Theme, *};
 use crate::thumbs::{Learned, Thumbs};
 use crate::viewer::Viewer;
-use crate::{mpv, preview, probe, winutil};
+use crate::{preview, probe, video, winutil};
 use eframe::egui::{self, epaint::RectShape, *};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -42,6 +42,7 @@ pub enum Act {
     Open,
     Fav,
     Copy,
+    Tools,
     CopyPath,
     Reveal,
     OpenWith,
@@ -127,6 +128,13 @@ pub struct App {
     /// cambios que pueden esperar, y cuánto costó el último repaso de la lista
     soft_dirty: bool,
     soft_layout: bool,
+    /// cambió la proporción de algo que está a la vista o cerca: se recoloca ya
+    near_layout: bool,
+    lay_scroll: f32,
+    near: scan::Near,
+    /// grupos de la lista actual (contarlos es lo más caro de recolocar)
+    grouped: Option<Vec<(String, usize, usize)>>,
+    aspects: Vec<f32>,
     heavy_at: Instant,
     heavy_cost: f32,
     dirty: bool,
@@ -170,12 +178,14 @@ pub struct App {
 
     pub menu: Option<Menu>,
     dialog: Option<Dialog>,
+    tool_rx:Option<Receiver<Result<serde_json::Value,String>>>,
+    pub clip_rx: Option<Receiver<Option<ColorImage>>>,
     toast: Option<(String, f64, &'static str)>,
     pub viewer: Option<Viewer>,
-    pub player: Option<mpv::Player>,
-    player_rx: Option<Receiver<Result<mpv::Player, String>>>,
+    pub player: Option<video::Player>,
+    player_rx: Option<Receiver<Result<video::Player, String>>>,
     pub player_err: Option<String>,
-    get_proc: Option<mpv::GetProc>,
+    get_proc: Option<video::GetProc>,
     exif: Arc<Mutex<Option<(String, Option<probe::Exif>)>>>,
     exif_for: String,
     lib_dirty: Option<Instant>,
@@ -207,12 +217,15 @@ impl App {
         ctx.options_mut(|o| o.input_options.max_double_click_delay = winutil::double_click());
         theme::install_fonts(ctx);
         let set = Settings::load();
+        crate::thumbs::QUOTA.store((set.quota as u64)<<20,std::sync::atomic::Ordering::Relaxed);
+        crate::thumbs::PRIVATE.store(set.private,std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
         let c = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
-        let roots = std::env::var("LIV_RAICES").map(|s| s.split(';').filter(|x| !x.is_empty()).map(|x| x.replace('/', "\\")).collect()).unwrap_or_default();
+        let roots = std::env::var("LIV_RAICES").map(|s| s.split(';').filter(|x| !x.is_empty()).map(|x| x.replace('/', "\\")).collect()).unwrap_or_else(|_|set.roots.clone());
         let cfg = Arc::new(Mutex::new(ScanCfg { roots, hidden: set.hidden.clone(), system: set.system, min_kb: set.min_kb }));
         let scanner = Scanner::new(tx.clone(), wake.clone());
+        let near = scan::Near::new(tx.clone(), wake.clone());
         // si se abrió para ver un archivo, la biblioteca espera a que se cierre el visor
         let lazy = !open.is_empty();
         if !lazy {
@@ -264,6 +277,11 @@ impl App {
             boot: 0,
             soft_dirty: false,
             soft_layout: false,
+            near_layout: false,
+            lay_scroll: 0.0,
+            near,
+            grouped: None,
+            aspects: vec![],
             heavy_at: Instant::now(),
             heavy_cost: 0.0,
             dirty: true,
@@ -296,7 +314,7 @@ impl App {
             side: (false, false),
             menu: None,
             dialog: None,
-            toast: None,
+            tool_rx:None,clip_rx:None,toast: None,
             viewer: None,
             player: None,
             player_rx: None,
@@ -333,9 +351,9 @@ impl App {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        let (c, hw) = (ctx.clone(), self.set.hwdec);
+        let (c, tune) = (ctx.clone(), self.tune());
         std::thread::spawn(move || {
-            let r = mpv::Player::create(c.clone(), gp, &[("hwdec", if hw { "auto-safe" } else { "no" })]);
+            let r = video::Player::create(c.clone(), gp, tune);
             let _ = tx.send(r);
             c.request_repaint();
         });
@@ -350,7 +368,7 @@ impl App {
                     Ok(p) => {
                         anota("motor de video listo");
                         self.player = Some(p);
-                        self.apply_all_video();
+                        self.apply_video();
                         if let Some(v) = &mut self.viewer {
                             v.need_load = true;
                         }
@@ -396,6 +414,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Library { lib, done, secs } => {
+                    self.near.forget();
                     let boot = secs < 0.0;
                     if boot && !lib.items.is_empty() {
                         eprintln!("índice: {} elementos a los {:.0} ms", lib.items.len(), self.t0.elapsed().as_secs_f64() * 1e3);
@@ -432,6 +451,15 @@ impl App {
                     }
                     self.touch();
                 }
+                Msg::Near(h, m) => {
+                    if let Some(i) = self.lib.by_hash(h) {
+                        let it = &mut self.lib.items[i as usize];
+                        let old = (it.w, it.h);
+                        m.apply(it);
+                        self.near_layout |= (it.w, it.h) != old;
+                        self.touch();
+                    }
+                }
                 Msg::Changed { upserts, removed } => {
                     for (d, it) in upserts {
                         self.lib.upsert(&d, it);
@@ -450,7 +478,7 @@ impl App {
                 let it = &mut self.lib.items[i as usize];
                 if (it.w, it.h) != (w, h) || (it.dur - dur).abs() > 0.01 {
                     if it.w as f32 * h as f32 != it.h as f32 * w as f32 {
-                        self.soft_layout = true;
+                        self.near_layout = true;
                     }
                     (it.w, it.h, it.dur) = (w, h, dur);
                     self.lib_dirty.get_or_insert(Instant::now());
@@ -463,12 +491,20 @@ impl App {
         if self.soft_dirty && still && since > (self.heavy_cost * 25.0).max(1.5) {
             self.dirty = true;
         }
-        if self.soft_layout && since > self.heavy_cost * if still { 6.0 } else { 40.0 } {
+        if self.near_layout {
+            // lo que está a la vista no espera; como mucho, un cuadro de cada tres se va en esto
+            if since > self.heavy_cost * 3.0 {
+                self.relayout = true;
+            } else {
+                ctx.request_repaint();
+            }
+        } else if self.soft_layout && since > 1.0 && (self.scroll - self.lay_scroll).abs() > 700.0 {
+            // lo aprendido de lejos espera a que se cambie de sitio
             self.relayout = true;
-        } else if self.soft_layout || self.soft_dirty {
+        } else if self.soft_dirty {
             ctx.request_repaint_after_secs(0.25);
         }
-        if still && self.lib_dirty.map_or(false, |t| t.elapsed().as_secs() > 20) {
+        if still && self.lib_dirty.map_or(false, |t| t.elapsed().as_secs() > 120) {
             self.save_lib();
         }
     }
@@ -488,6 +524,7 @@ impl App {
     pub fn rescan(&mut self) {
         if self.loaded {
             let mut c = self.cfg.lock().unwrap();
+            if std::env::var_os("LIV_RAICES").is_none(){c.roots=self.set.roots.clone();}
             (c.hidden, c.system, c.min_kb) = (self.set.hidden.clone(), self.set.system, self.set.min_kb);
             self.scanner.start(c.clone(), &self.lib);
         }
@@ -501,6 +538,7 @@ impl App {
     fn refilter(&mut self) {
         self.dirty = false;
         self.soft_dirty = false;
+        self.grouped = None;
         self.ids_ok = false;
         self.relayout = true;
         let lib = &self.lib;
@@ -518,7 +556,13 @@ impl App {
         for (d, c) in lib.dirs.iter().zip(&per_dir) {
             *self.drive_counts.entry(d.chars().next().unwrap_or('?')).or_default() += c.0;
         }
-        let toks: Vec<String> = fold(&self.query).split_whitespace().map(String::from).collect();
+        let mut filters=Vec::new();
+        let toks: Vec<String> = fold(&self.query).split_whitespace().filter(|s|{
+            if let Some((k,v))=s.split_once(':'){
+                if ["ancho","alto","seg","maxseg","mb","tipo","ext"].contains(&k)&&!v.is_empty(){filters.push((k.to_string(),v.to_string(),v.parse::<f64>().unwrap_or(f64::INFINITY)));return false}
+            }
+            true
+        }).map(String::from).collect();
         // qué palabras cumple ya cada carpeta: así sólo se miran los nombres cuando hace falta
         let all = (1u64 << toks.len().min(63)) - 1;
         let dir_hit: Vec<u64> = if toks.is_empty() {
@@ -583,7 +627,11 @@ impl App {
                     Source::Month(..) => month.contains(&it.date),
                     Source::Smart(k) => dir_ok[it.dir as usize] || albums::smart_name(&it.name) >> k & 1 == 1,
                     _ => dir_ok[it.dir as usize],
-                }) && (only == 0 || (only == 1) == (it.kind == Kind::Photo)) && hit(it.dir, &it.name, it.date)
+                }) && (only == 0 || (only == 1) == (it.kind == Kind::Photo)) && hit(it.dir, &it.name, it.date) && filters.iter().all(|(k,v,x)| match k.as_str(){
+                    "ancho"=>it.w as f64>=*x,"alto"=>it.h as f64>=*x,"seg"=>it.dur as f64>=*x,"maxseg"=>it.dur>0.0&&it.dur as f64<=*x,
+                    "mb"=>it.size as f64>=*x*1048576.,"tipo"=>matches!((v.as_str(),it.kind),("foto",Kind::Photo)|("video",Kind::Video)),
+                    _=>ext_of(&it.name).eq_ignore_ascii_case(v)
+                })
             })
             .collect::<Vec<_>>())
         .concat();
@@ -684,25 +732,37 @@ impl App {
             .then(|| self.lay.visible(self.scroll, self.scroll + 400.0).next())
             .flatten()
             .and_then(|i| Some((i, self.lay.tiles[i].top() - self.scroll, self.lay_ids.get(i).copied()?)));
+        // si sólo cambiaron medidas, la fila de arriba sigue empezando donde empezaba
+        let pin = anchor.filter(|_| self.ids_ok && key == self.lay_key).map_or(usize::MAX, |a| a.0);
         self.relayout = false;
-        self.soft_layout = false;
+        (self.soft_layout, self.near_layout) = (false, false);
         let t0 = Instant::now();
         self.lay_key = key;
-        let mode = [Mode::Justified, Mode::Columns, Mode::Grid][self.set.layout.min(2) as usize];
+        let mode = [Mode::Justified, Mode::Columns, Mode::Grid, Mode::Grid][self.set.layout.min(3) as usize];
         let top = self.place_cards(w);
         let its = &self.lib.items;
-        let g = self.groups();
+        let g = self.grouped.take().unwrap_or_else(|| self.groups());
+        let list = &self.list;
+        // de una pasada y repartido: la biblioteca no cabe en la caché del procesador
+        self.aspects = par(list.len(), |r| {
+            r.map(|n| {
+                let it = &its[list[n] as usize];
+                if it.w > 0 { it.w as f32 / it.h.max(1) as f32 } else if it.kind == Kind::Video { 16.0 / 9.0 } else { 4.0 / 3.0 }
+            })
+            .collect::<Vec<_>>()
+        })
+        .concat();
+        let asp = &self.aspects;
         self.lay = Layout::build(
             &g,
-            |n| {
-                let it = &its[self.list[n] as usize];
-                if it.w > 0 { it.w as f32 / it.h.max(1) as f32 } else if it.kind == Kind::Video { 16.0 / 9.0 } else { 4.0 / 3.0 }
-            },
+            |n| asp[n],
             mode,
             w,
             self.set.tile,
             top,
+            pin,
         );
+        self.grouped = Some(g);
         if !self.ids_ok {
             let (lib, list) = (&self.lib, &self.list);
             self.lay_ids = par(list.len(), |r| r.map(|k| path_hash(lib.dir(list[k]), &lib.items[list[k] as usize].name)).collect::<Vec<_>>()).concat();
@@ -716,6 +776,7 @@ impl App {
                 self.target = self.scroll + d;
             }
         }
+        self.lay_scroll = self.scroll;
         self.heavy_at = Instant::now();
         self.heavy_cost = t0.elapsed().as_secs_f32();
     }
@@ -843,11 +904,12 @@ impl App {
             Act::Copy => {
                 if winutil::copy_files(&on) {
                     self.toast(ctx, format!("{files} en el portapapeles"), ic::COPY);
-                }
+                } else {self.toast(ctx,"No se pudieron copiar los archivos",ic::WARN);}
             }
+            Act::Tools=>self.tools(ctx,on),
             Act::CopyPath => {
-                ctx.copy_text(on.join("\r\n"));
-                self.toast(ctx, "Ruta copiada", ic::LINK);
+                if winutil::text(&on.join("\r\n")) {self.toast(ctx,if n==1{"Ruta copiada"}else{"Rutas copiadas"},ic::LINK);}
+                else {self.toast(ctx,"No se pudo copiar la ruta",ic::WARN);}
             }
             Act::Reveal => on.first().map(|p| winutil::reveal(p)).unwrap_or(()),
             Act::OpenWith => on.first().map(|p| winutil::open_with(p)).unwrap_or(()),
@@ -898,7 +960,7 @@ impl App {
             }
             Act::Speed(s) => {
                 if let Some(p) = &self.player {
-                    p.mpv.set("speed", &s.to_string());
+                    p.speed(s as f64);
                 }
             }
             Act::Slide(s) => self.set.slide_secs = s,
@@ -1280,9 +1342,9 @@ impl App {
             }
         }
         if !only_cards {
-            let q = put(108.0);
-            let tips = ["Mosaico: fotos completas en filas", "Columnas: fotos completas en columnas", "Cuadrícula: recortadas en cuadrado"];
-            if let Some(i) = segments(ui, &th, q, Id::unique("modo"), &["", "", ""], self.set.layout as usize, icon(14.0), &tips) {
+            let q = put(144.0);
+            let tips = ["Mosaico: fotos completas en filas", "Columnas: fotos completas en columnas", "Cuadrícula: recortadas en cuadrado","Mosaico uniforme: encajar sin recortar"];
+            if let Some(i) = segments(ui, &th, q, Id::unique("modo"), &["", "", "", ""], self.set.layout as usize, icon(14.0), &tips) {
                 self.set.layout = i as u8;
             }
             // dibujitos de cada acomodo
@@ -1290,6 +1352,7 @@ impl App {
                 &[(0.0, 0.0, 9.0, 6.0), (10.5, 0.0, 4.5, 6.0), (0.0, 7.5, 4.5, 6.0), (6.0, 7.5, 9.0, 6.0)][..],
                 &[(0.0, 0.0, 6.7, 8.0), (0.0, 9.5, 6.7, 4.0), (8.2, 0.0, 6.7, 4.0), (8.2, 5.5, 6.7, 8.0)][..],
                 &[(0.6, 0.0, 6.0, 6.0), (8.2, 0.0, 6.0, 6.0), (0.6, 7.6, 6.0, 6.0), (8.2, 7.6, 6.0, 6.0)][..],
+                &[(0.0,0.0,15.0,13.0),(2.5,3.5,10.0,6.0)][..],
             ]
             .iter()
             .enumerate()
@@ -1418,6 +1481,12 @@ impl App {
                 })
                 .collect();
             self.thumbs.want(reqs.into_iter());
+            // las medidas se piden con más antelación que las miniaturas, para que al llegar ya esté todo en su sitio
+            let lib = &self.lib;
+            let far = (s + h * 5.0, (s - h * 2.0).max(0.0));
+            let ids = order.iter().copied().chain(self.lay.visible(s + h, far.0)).chain(self.lay.visible(far.1, s));
+            let ids = ids.filter(|&n| { let it = &lib.items[self.list[n] as usize]; it.w == 0 && !it.probed && !it.cloud }).map(|n| (self.lay_ids[n], self.list[n]));
+            self.near.want(ids, |i| (lib.path(i), lib.items[i as usize].kind == Kind::Video));
         }
 
         // cabeceras
@@ -1460,8 +1529,9 @@ impl App {
             match slot.and_then(|s| s.tex.as_ref()) {
                 Some(t) => {
                     let [tw, tht] = t.resolution();
-                    let uv = cover(tw as f32 / tht as f32, q2.width() / q2.height(), 1.0 + ht * 0.045);
-                    clip.add(RectShape::filled(q2, rad, Color32::WHITE.gamma_multiply(fade)).with_texture(t.id(), uv));
+                    let (target,uv)=tile_fit(q2,tw as f32/tht as f32,self.set.layout,ht);
+                    clip.rect_filled(q2,rad,th.card);
+                    clip.add(RectShape::filled(target, if self.set.layout==2{rad}else{CornerRadius::ZERO}, Color32::WHITE.gamma_multiply(fade)).with_texture(t.id(),uv));
                 }
                 None if slot.is_some() || it.cloud => {
                     let e = if it.cloud { "Sólo en la nube".to_string() } else { ext_of(&it.name).to_uppercase() };
@@ -1479,7 +1549,9 @@ impl App {
                     let path = self.lib.path(i);
                     if let Some(tex) = self.preview.frame(&ctx, &path, k, true) {
                         let [a, b] = tex.resolution();
-                        clip.add(RectShape::filled(q2, rad, Color32::WHITE).with_texture(tex.id(), cover(a as f32 / b as f32, q2.width() / q2.height(), 1.0)));
+                        let (target,uv)=tile_fit(q2,a as f32/b as f32,self.set.layout,0.0);
+                        clip.rect_filled(q2,rad,th.card);
+                        clip.add(RectShape::filled(target, if self.set.layout==2{rad}else{CornerRadius::ZERO}, Color32::WHITE).with_texture(tex.id(),uv));
                     }
                     let pr = Rect::from_min_size(pos2(q2.left() + 8.0, q2.bottom() - 7.0), vec2((q2.width() - 16.0) * k as f32, 3.0));
                     clip.rect_filled(pr, 1.5, Color32::WHITE);
@@ -1757,9 +1829,9 @@ impl App {
             // desde el visor siempre se copia: lo que se está mirando no debe desaparecer
             let view = self.viewer.is_some();
             let video = self.player.as_ref().filter(|p| view && p.loaded && !p.b("pause"));
-            video.map(|p| p.mpv.set("pause", "yes"));
+            video.map(|p| p.pause(true));
             crate::drag::files(self.hwnd, &paths, self.thumbs.image(key), button == PointerButton::Secondary, view);
-            video.map(|p| p.mpv.set("pause", "no"));
+            video.map(|p| p.pause(false));
             self.carried = Some(Instant::now());
         }
         // Windows se quedó con el «soltar» del botón: hay que contárselo a la interfaz
@@ -1872,6 +1944,7 @@ impl App {
             v.push(mi(ic::PHOTOS, "Copiar imagen", "", Act::CopyFrame));
         }
         v.push(mi(ic::LINK, "Copiar ruta", "Ctrl+Mayús+C", Act::CopyPath));
+        v.push(mi(ic::EDIT, "Herramientas…", "", Act::Tools));
         if one {
             v.push(sep());
             v.push(mi(ic::FOLDER, "Ver su carpeta", "", Act::GoFolder));
@@ -1991,7 +2064,7 @@ impl App {
             self.act(&ctx, Act::Fav, on.clone());
         }
         // Ctrl+C llega como evento de copia, no como tecla
-        if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) {
+        if path_key(ui) {self.act(&ctx,Act::CopyPath,on);} else if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) {
             self.act(&ctx, if shift { Act::CopyPath } else { Act::Copy }, on);
         }
     }
@@ -2106,7 +2179,9 @@ impl App {
             ctx.request_repaint();
         }
         let back = ui.interact(full, Id::unique("menu-fondo"), Sense::click_and_drag());
-        let ih = |i: &MenuItem| if i.act.is_some() { 31.0 } else { 9.0 };
+        let base:f32=m.items.iter().map(|i|if i.act.is_some(){31.0}else{9.0}).sum();
+        let scale=((full.height()-30.0)/base).clamp(0.1,1.0);
+        let ih = |i: &MenuItem| scale * if i.act.is_some() { 31.0 } else { 9.0 };
         let mut w: f32 = 200.0;
         for i in &m.items {
             let a = ui.painter().layout_no_wrap(i.txt.clone(), reg(13.0), th.text).size().x;
@@ -2127,6 +2202,18 @@ impl App {
         p.rect(r, 12.0, th.pop, Stroke::new(1.0, th.line), StrokeKind::Outside);
         let mut y = r.top() + 6.0;
         let mut hit = None;
+        let mid=Id::unique(("menu-cursor",m.born.to_bits()));
+        let mut cursor=ctx.data_mut(|d|d.get_temp::<usize>(mid));
+        let keys:Vec<_>=m.items.iter().enumerate().filter(|(_,i)|i.act.is_some()).map(|(k,_)|k).collect();
+        if !keys.is_empty(){
+            let down=ui.input(|i|i.key_pressed(Key::ArrowDown)||(i.key_pressed(Key::Tab)&&!i.modifiers.shift));
+            let up=ui.input(|i|i.key_pressed(Key::ArrowUp)||(i.key_pressed(Key::Tab)&&i.modifiers.shift));
+            if up||down {
+                let idx=cursor.and_then(|v|keys.iter().position(|k|*k==v));
+                cursor=Some(keys[if up{(idx.unwrap_or(0)+keys.len()-1)%keys.len()}else{idx.map_or(0,|k|(k+1)%keys.len())}]);
+                ctx.data_mut(|d|d.insert_temp(mid,cursor.unwrap()));
+            }
+        }
         for (k, i) in m.items.iter().enumerate() {
             let q = Rect::from_min_size(pos2(r.left() + 6.0, y), vec2(w - 12.0, ih(i)));
             y += ih(i);
@@ -2136,14 +2223,14 @@ impl App {
             };
             let resp = ui.interact(q, Id::unique(("menu", k)), Sense::click());
             let del = matches!(act, Act::Trash);
-            if resp.hovered() {
+            if resp.hovered() || cursor==Some(k) {
                 p.rect_filled(q, 7.0, if del { rgbc(0xe5484d).gamma_multiply(0.16) } else { th.hover });
             }
             let col = if del { rgbc(0xe5595e) } else if i.on { th.accent } else { th.text };
             p.text(pos2(q.left() + 17.0, q.center().y), Align2::CENTER_CENTER, if i.on { ic::CHECK } else { i.ico }, icon(14.0), if del || i.on { col } else { th.sub });
             p.text(pos2(q.left() + 36.0, q.center().y), Align2::LEFT_CENTER, &i.txt, if i.on { semi(13.0) } else { reg(13.0) }, col);
             p.text(pos2(q.right() - 10.0, q.center().y), Align2::RIGHT_CENTER, i.key, reg(11.5), th.sub);
-            if resp.clicked() {
+            if resp.clicked() || (cursor==Some(k) && ui.input(|i|i.key_pressed(Key::Enter))) {
                 hit = Some(act.clone());
             }
         }
@@ -2192,8 +2279,8 @@ impl App {
                     keep = false;
                     if self.viewer.as_ref().map_or(false, |x| v.iter().any(|p| x.path() == p)) {
                         if let Some(p) = &mut self.player {
-                            // mpv mantiene el archivo abierto: hay que soltarlo primero
-                            let _ = p.mpv.cmd(&["stop"]);
+                            // mientras se ve está abierto: hay que soltarlo primero
+                            p.stop(true);
                         }
                     }
                     self.preview.release();
@@ -2324,7 +2411,42 @@ impl App {
         head(ui, "Ratón");
         let r = row(ui, "Abrir con un solo clic", "Se selecciona manteniendo el clic o con el círculo de la esquina. Apagado: como en el Explorador");
         toggle(ui, &th, r, Id::unique("unclic"), &mut self.set.one_click);
-        head(ui, "Biblioteca");
+        head(ui,"Biblioteca");
+        ui.label("Buscar · tipo:video seg:30 maxseg:300 ancho:1920 alto:1080 mb:5 ext:mp4");
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(!self.query.trim().is_empty(),egui::Button::new("Guardar búsqueda como álbum")).clicked(){self.set.albums.insert(self.query.clone());}
+            if ui.button("Mosaico sin recortes").clicked(){self.set.layout=3;}
+        });
+        for query in self.set.albums.clone(){ui.horizontal(|ui|{
+            if ui.small_button("Quitar").clicked(){self.set.albums.remove(&query);}
+            if ui.button(&query).clicked(){self.query=query;self.only=0;self.go(Source::All);self.reset_view();}
+        });}
+        ui.separator();
+        ui.label("Origen · Sin carpetas elegidas se exploran los discos locales y extraíbles.");
+        let mut roots_changed=false;
+        for dir in self.set.roots.clone(){ui.horizontal(|ui|{
+            if ui.small_button("Quitar").clicked(){self.set.roots.retain(|s|*s!=dir);roots_changed=true;}
+            ui.label(&dir);
+        });}
+        if ui.button("Elegir carpeta o disco…").clicked(){
+            if let Some(d)=rfd::FileDialog::new().pick_folder(){let s=d.to_string_lossy().to_string();if !self.set.roots.contains(&s){self.set.roots.push(s);roots_changed=true;}}
+        }
+        if roots_changed{self.set.save();self.rescan();}
+        ui.separator();
+        if ui.checkbox(&mut self.set.private,"Modo privado · sin reanudación ni nuevas miniaturas en disco").changed(){
+            crate::thumbs::PRIVATE.store(self.set.private,std::sync::atomic::Ordering::Relaxed);
+        }
+        ui.label("El índice de la biblioteca y los favoritos se conservan.");
+        ui.horizontal_wrapped(|ui|{
+            if ui.button("Borrar historial de reproducción").clicked(){self.set.resume.clear();self.set.save();self.toast(ui.ctx(),"Historial borrado",ic::CHECK);}
+            if ui.button("Compactar").clicked(){let ok=self.thumbs.compact();self.toast(ui.ctx(),if ok{"Caché compactada"}else{"Revisa otras ventanas de Liv y permisos de escritura"},ic::REFRESH);}
+            if ui.button("Vaciar caché de miniaturas").clicked(){let ok=self.thumbs.clear_disk();self.toast(ui.ctx(),if ok{"Caché vaciada"}else{"No se pudo vaciar la caché"},ic::REFRESH);}
+        });
+        if ui.add(egui::Slider::new(&mut self.set.quota,64..=32768).logarithmic(true).text("Límite de miniaturas (MiB)")).changed(){
+            crate::thumbs::QUOTA.store((self.set.quota as u64)<<20,std::sync::atomic::Ordering::Relaxed);
+        }
+        ui.label("Al llegar al límite se detienen las escrituras. Vacía la caché para liberar espacio.");
+        ui.separator();
         let r = row(ui, "Ignorar imágenes pequeñas", "Oculta iconos y recortes por debajo de este peso");
         let q = right(r, 200.0);
         let mut v = self.set.min_kb as f32;
@@ -2368,11 +2490,11 @@ impl App {
         let r = row(ui, "Calidad de imagen del video", "Baja si tu equipo se queda corto");
         if let Some(i) = segments(ui, &th, right(r, 290.0), Id::unique("cal"), &["Eficiente", "Media", "Alta", "Máxima"], self.set.quality as usize, semi(12.0), &[]) {
             self.set.quality = i as u8;
-            self.apply_all_video();
+            self.apply_video();
         }
         let r = row(ui, "Decodificar con la tarjeta gráfica", "Menos consumo y sin saltos en 4K");
         if toggle(ui, &th, r, Id::unique("hw"), &mut self.set.hwdec) {
-            self.apply_all_video();
+            self.apply_video();
         }
         let r = row(ui, "Continuar donde lo dejé", "");
         toggle(ui, &th, r, Id::unique("rem"), &mut self.set.remember);
@@ -2380,7 +2502,16 @@ impl App {
         toggle(ui, &th, r, Id::unique("aut"), &mut self.set.autonext);
         let r = row(ui, "Solo videos al ver videos", "Anterior y siguiente se saltan las fotos");
         toggle(ui, &th, r, Id::unique("svi"), &mut self.set.only_video);
-        head(ui, "Atajos");
+        head(ui,"Atajos");
+        for (idx,title) in ["Pantalla completa","Herramientas de selección","Marcadores y vídeo"].iter().enumerate(){
+            ui.horizontal_wrapped(|ui|{ui.label(*title);for n in [2,3,4,5,6,7,8,9,10,11,12]{
+                if ui.selectable_label(self.set.hotkeys[idx]==n,format!("F{n}")).clicked(){
+                    if let Some(other)=self.set.hotkeys.iter().position(|k|*k==n){self.set.hotkeys.swap(idx,other)}else{self.set.hotkeys[idx]=n}
+                }
+            }});
+        }
+        ui.label("Ctrl + Mayús + C · Copiar rutas    |    Ctrl + S · Guardar copia");
+        ui.label("Editor · Ctrl + Mayús + S guarda el proyecto, Ctrl + O lo restaura.");
         for (a, b) in [
             ("Clic · Intro", "Abrir"),
             ("Mantener el clic, o el círculo", "Seleccionar"),
@@ -2416,7 +2547,7 @@ impl App {
             label(ui.painter(), pos2(r.left() + 200.0, r.center().y), b, reg(12.5), th.sub, r.width() - 200.0);
         }
         ui.add_space(8.0);
-        ui.label(RichText::new(format!("Liv {} · motor mpv/FFmpeg · miniaturas guardadas: {}", env!("CARGO_PKG_VERSION"), tamano(self.thumbs.cache_size()))).font(reg(11.5)).color(th.sub));
+        ui.label(RichText::new(format!("Liv {} · motor propio con FFmpeg · miniaturas guardadas: {}", env!("CARGO_PKG_VERSION"), tamano(self.thumbs.cache_size()))).font(reg(11.5)).color(th.sub));
         ui.add_space(10.0);
     }
 
@@ -2483,6 +2614,7 @@ impl App {
                 "albumes" => self.go(Source::Albums),
                 "smart" => self.go(Source::Smart(num as u8)),
                 "todo" => self.go(Source::All),
+                "videos" => self.go(Source::Videos),
                 "menu" => {
                     let p = self.lib.path(self.list[0]);
                     self.media_menu(ctx, pos2(500.0, 200.0), vec![p], true);
@@ -2500,17 +2632,35 @@ impl App {
                         v.tab = if num < 0.0 { None } else { Some(num as u8) };
                     }
                 }
-                "mpv" => {
+                "video" => {
                     if let Some(p) = &self.player {
-                        p.mpv.cmd_async(&b.split(' ').collect::<Vec<_>>());
+                        let (o, x) = b.split_once(' ').unwrap_or((b, ""));
+                        let n: f64 = x.parse().unwrap_or(0.0);
+                        match o {
+                            "ir" => p.seek(n),
+                            "ojea" => p.peek(n),
+                            "por" => p.by(n),
+                            "pausa" => p.pause(n > 0.0),
+                            "veloz" => p.speed(n),
+                            "sonido" => p.sound(n as i32),
+                            "subs" => p.sub((n >= 0.0).then_some(n as i32)),
+                            "carga" => eprintln!("  subtítulos: {}", p.add_subs(x)),
+                            "repite" => p.repeat(n > 0.0),
+                            "ab" => p.ab(),
+                            "cuadro" => p.step(n as i32),
+                            "capitulo" => p.chapter(n as usize),
+                            "salida" => p.device(x),
+                            _ => eprintln!("orden de video desconocida: {o}"),
+                        }
                     }
                 }
                 "prop" => {
                     for k in b.split(' ') {
-                        eprintln!("  {k} = {}", self.player.as_ref().map_or("(sin motor)".into(), |p| p.mpv.get(k).unwrap_or_default()));
+                        eprintln!("  {k} = {}", self.player.as_ref().map_or("(sin motor)".into(), |p| p.s(k).to_string()));
                     }
                 }
                 "mide0" => d.frames.clear(),
+                "causas" => eprintln!("[{b}] {:?}", ctx.repaint_causes().iter().map(|c| format!("{}:{}", c.file, c.line)).collect::<Vec<_>>()),
                 "mide" => {
                     let mut f = d.frames.clone();
                     f.sort_by(f32::total_cmp);
@@ -2540,6 +2690,7 @@ impl App {
                 }
                 "tecla" => {
                     let (n, m) = b.split_once('+').map_or((b, Modifiers::NONE), |(m, k)| (k, if m == "ctrl" { Modifiers::COMMAND } else if m == "alt" { Modifiers::ALT } else { Modifiers::SHIFT }));
+                    let m=if b.starts_with("ctrlshift+"){Modifiers::CTRL|Modifiers::COMMAND|Modifiers::SHIFT}else{m};
                     if let Some(key) = Key::from_name(n) {
                         for pressed in [true, false] {
                             self.inject.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: m });
@@ -2563,6 +2714,45 @@ impl App {
                         self.inject2 = [true, false].map(|pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }).into();
                     }
                 }
+                // cuánto de lo que está a la vista tiene su forma real, y cuánto cuesta recolocar
+                "encaje" => {
+                    let v: Vec<usize> = self.lay.visible(self.scroll, self.scroll + ctx.content_rect().height()).collect();
+                    let its: Vec<_> = v.iter().map(|&n| (&self.lib.items[self.list[n] as usize], self.aspects[n])).collect();
+                    let bad = its.iter().filter(|(i, a)| i.w == 0 || (i.w as f32 / i.h.max(1) as f32 - a).abs() > 0.01).count();
+                    let left = self.lib.items.iter().filter(|i| i.w == 0).count();
+                    eprintln!("[{b}] a la vista {} · sin su forma {bad} · en toda la biblioteca {left} · recolocar {:.1} ms", v.len(), self.heavy_cost * 1000.0);
+                }
+                "salta" => {
+                    self.scroll = self.lay.height * num;
+                    self.target = self.scroll;
+                }
+                // compara las medidas de la cabecera con las del video decodificado
+                "cabeceras" => {
+                    let v: Vec<u32> = (0..self.lib.items.len() as u32).filter(|&i| self.lib.items[i as usize].kind == Kind::Video && !self.lib.items[i as usize].cloud).collect();
+                    let mut g = crate::video::Grabber::new(4).unwrap();
+                    let (mut ok, mut none, mut bad, mut t1, mut t2) = (0, 0, 0, 0.0, 0.0);
+                    for j in 0..(num as usize).min(v.len()) {
+                        let p = self.lib.path(v[(j * 7919 + 13) * 104729 % v.len()]);
+                        let t = Instant::now();
+                        let m = probe::video(Path::new(&p));
+                        t1 += t.elapsed().as_secs_f32();
+                        let t = Instant::now();
+                        let f = g.grab(&p, 0.12, true, 64).or_else(|| g.grab(&p, 0.0, false, 64));
+                        g.close();
+                        t2 += t.elapsed().as_secs_f32();
+                        let Some(f) = f else { continue };
+                        if m.w == 0 {
+                            none += 1;
+                            eprintln!("  sin leer: {}", ext_of(&p));
+                        } else if (m.w as f32 / m.h as f32 / (f.w as f32 / f.h as f32) - 1.0).abs() < 0.02 && (m.dur - f.dur).abs() < 1.0 {
+                            ok += 1;
+                        } else {
+                            bad += 1;
+                            eprintln!("  distinto: {} {}x{} {:.1} s / {}x{} {:.1} s", ext_of(&p), m.w, m.h, m.dur, f.w, f.h, f.dur);
+                        }
+                    }
+                    eprintln!("cabeceras: {ok} iguales, {bad} distintas, {none} sin leer · {t1:.1} s contra {t2:.1} s");
+                }
                 // "muestra N": intenta la miniatura de N fotos y N/6 videos al azar y cuenta fallos por formato
                 "muestra" => {
                     let t = Instant::now();
@@ -2581,7 +2771,7 @@ impl App {
                     eprintln!("fotos {} fallan {} · {:.0} s", ph.len(), r.len(), t.elapsed().as_secs_f32());
                     r.iter().for_each(|&i| bad(&ph[i]));
                     let vi = pick(Kind::Video, num as usize / 6);
-                    let mut g = crate::mpv::Grabber::new(4).unwrap();
+                    let mut g = crate::video::Grabber::new(4).unwrap();
                     let (mut f, mut slow) = (vec![], 0.0f32);
                     for p in &vi {
                         let t = Instant::now();
@@ -2629,7 +2819,9 @@ impl App {
                 _ => eprintln!("paso desconocido: {c}"),
             }
         }
-        ctx.request_repaint_after_secs(0.02);
+        // sin pedir cuadros de más: falsearía las medidas
+        let next = d.steps.first().map_or(0.02, |s| s.0 - d.start.elapsed().as_secs_f64());
+        ctx.request_repaint_after_secs(next.max(0.001) as f32);
         self.demo = Some(d);
     }
 }
@@ -2650,8 +2842,9 @@ impl eframe::App for App {
         [0.0; 4]
     }
 
-    fn raw_input_hook(&mut self, _: &Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
         raw.events.append(&mut self.after);
+        for event in &mut raw.events {if let Event::Paste(s)=event {*s=winutil::pasted().unwrap_or_default().replace("\r\n","\n");}}
         if self.demo.is_some() {
             // el ratón de verdad no debe cruzarse con el del guion
             raw.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::MouseWheel { .. } | Event::MouseMoved(_)));
@@ -2659,7 +2852,9 @@ impl eframe::App for App {
                 raw.events.push(self.inject2.remove(0));
             }
             raw.events.append(&mut self.inject);
-            raw.events.insert(0, Event::ModifiersChanged(self.demo_mods));
+            if !raw.events.is_empty() || ctx.input(|i| i.modifiers) != self.demo_mods {
+                raw.events.insert(0, Event::ModifiersChanged(self.demo_mods));
+            }
         }
         // Los laterales se atienden al pulsar y no llegan a la interfaz: así no cuentan como arrastre ni
         // dependen de que el ratón esté quieto
@@ -2736,6 +2931,27 @@ impl eframe::App for App {
         lap("motor");
         self.demo(&ctx);
         lap("guion");
+        self.finish_tools(&ctx);
+        if let Some(res)=self.clip_rx.as_ref().map(|rx|rx.try_recv()){
+            match res{
+                Err(std::sync::mpsc::TryRecvError::Empty)=>{},
+                _=>{self.clip_rx=None;
+                    if res.ok().flatten().is_some_and(|img|winutil::image(&img)){self.toast(&ctx,"Imagen copiada",ic::COPY);}
+                    else {self.toast(&ctx,"No se pudo copiar la imagen",ic::WARN);}
+                }
+            }
+        }
+        if self.dialog.is_none() && self.menu.is_none() && self.pip.is_none(){
+            if self.viewer.as_ref().is_none_or(|v|v.edit.is_none()) && self.set.hotkeys[1..].iter().enumerate().any(|(index,k)| (index==0 || self.viewer.as_ref().is_some_and(|v|crate::viewer::motor(v.path()))) && ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::Key{key,pressed:true,repeat:false,modifiers,..} if modifiers.is_none()&&Some(*key)==Key::from_name(&format!("F{k}")))))) {
+                let paths=if let Some(v)=self.viewer.as_ref(){vec![v.path().to_string()]}else{self.selected()};
+                self.tools(&ctx,paths);
+            }
+            let full_key=ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::Key{key,pressed:true,repeat:false,modifiers,..} if modifiers.is_none() && Some(*key)==Key::from_name(&format!("F{}",self.set.hotkeys[0])))));
+            let fs=ctx.input(|i|i.viewport().fullscreen.unwrap_or(false));
+            if full_key || (fs && self.viewer.is_none() && ctx.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Escape))){
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fs));
+            }
+        }
         // Alt+flechas y la tecla «atrás» que envían algunos ratones hacen lo mismo que los botones laterales
         let (kb, kf) = ctx.input_mut(|i| (i.consume_key(Modifiers::ALT, Key::ArrowLeft) | i.consume_key(Modifiers::NONE, Key::BrowserBack), i.consume_key(Modifiers::ALT, Key::ArrowRight)));
         let (mb, mf) = std::mem::take(&mut self.side);
@@ -2755,7 +2971,7 @@ impl eframe::App for App {
         if let Some(f) = drop.first().filter(|_| !own) {
             let sub = drop.len() == 1 && ["srt", "ass", "ssa", "vtt", "sub", "sup"].iter().any(|e| ext_of(f).eq_ignore_ascii_case(e));
             match (&self.player, sub && self.viewer.is_some()) {
-                (Some(p), true) => p.mpv.cmd_async(&["sub-add", f, "select"]),
+                (Some(_), true) => self.add_subs(&ctx, f),
                 _ => self.open_files(&ctx, f.clone(), drop.clone()),
             }
         }
@@ -2765,7 +2981,7 @@ impl eframe::App for App {
             backdrop(ui.painter(), full, &self.th.back);
             let live = self.viewer.is_none();
             let tb = Rect::from_min_size(full.min, vec2(full.width(), 48.0));
-            let sw = 226.0 * ctx.animate_bool_with_time_and_easing(Id::unique("lado-t"), self.set.sidebar && full.width() > 620.0, 0.22, |t| ease_out(t));
+            let sw = 226.0 * ctx.animate_bool_with_time_and_easing(Id::unique("lado-t"), self.set.sidebar && full.width() > 840.0, 0.22, |t| ease_out(t));
             let main = Rect::from_min_max(pos2(full.left() + sw.max(8.0), tb.bottom()), full.max - vec2(8.0, 8.0));
             if sw > 1.0 {
                 let r = Rect::from_min_max(pos2(full.left() + sw - 226.0, tb.bottom()), pos2(full.left() + sw, full.bottom()));
@@ -2792,17 +3008,23 @@ impl eframe::App for App {
         }
         self.dialog_ui(ui, full);
         self.menu_ui(ui, full);
+        if crate::settings::FAILED.swap(false,std::sync::atomic::Ordering::Relaxed){self.toast(&ctx,"No se pudieron guardar los ajustes",ic::WARN);}
         self.toast_ui(ui, full);
         self.frame_edges(ui, full);
         self.carry_out(&ctx);
-        if first {
+        // egui-winit sin arboard sólo genera Paste si su búfer interno no está vacío.
+        // El marcador es interno. El texto se lee de Windows al recibir el evento.
+        if let Some(text)=ctx.output(|out|out.commands.iter().find_map(|cmd|match cmd{
+            egui::OutputCommand::CopyText(s)=>Some(s.clone()),_=>None
+        })){if !winutil::text(&text){self.toast(&ctx,"No se pudo copiar el texto",ic::WARN);}}
+        if first {ctx.copy_text(" ".to_owned());
             self.lay_key.2 = 8;
         }
         ctx.input(|i| {
             if let (Some(r), Some(false), false) = (i.viewport().inner_rect, i.viewport().maximized, i.viewport().fullscreen.unwrap_or(false) || self.pip.is_some()) {
                 self.set.win = [r.width(), r.height()];
             }
-            self.set.maximized = i.viewport().maximized.unwrap_or(false);
+            if !i.viewport().fullscreen.unwrap_or(false)&&self.pip.is_none(){self.set.maximized=i.viewport().maximized.unwrap_or(false);}
         });
     }
 
@@ -2815,7 +3037,7 @@ impl eframe::App for App {
         winutil::keep_awake(false);
         anota(&format!("cerrada tras {:.1} s ({})", self.t0.elapsed().as_secs_f32(), if self.asked_close { "botón cerrar" } else { "desde fuera: Alt+F4, barra de tareas o Windows" }));
         // Todo está guardado. Salida directa: la normal ejecuta la limpieza de cada DLL con los hilos ya
-        // muertos, y ahí mpv o el controlador de video pueden quedarse esperando para siempre.
+        // muertos, y ahí el motor o el controlador de video pueden quedarse esperando para siempre.
         winutil::quit();
     }
 }
@@ -2856,4 +3078,84 @@ pub fn spinner(p: &Painter, c: Pos2, r: f32, col: Color32, t: f64) {
     let a0 = t as f32 * 5.0;
     let pts: Vec<Pos2> = (0..=n).map(|i| c + Vec2::angled(a0 + i as f32 / n as f32 * 4.4) * r).collect();
     p.add(Shape::line(pts, Stroke::new((r * 0.24).max(1.8), col)));
+}
+
+pub fn path_key(ui:&Ui)->bool{
+    ui.input(|i|i.events.iter().any(|e|matches!(e,Event::Key{key:Key::C,pressed:true,repeat:false,modifiers:m,..} if (m.ctrl||m.command)&&m.shift&&!m.alt)))
+}
+fn tile_fit(q:Rect,aspect:f32,mode:u8,hover:f32)->(Rect,Rect){
+    if mode==2{return (q,cover(aspect,q.aspect_ratio(),1.0+hover*0.045))}
+    let w=q.width().min(q.height()*aspect);
+    (Rect::from_center_size(q.center(),vec2(w,w/aspect)),Rect::from_min_max(Pos2::ZERO,pos2(1.,1.)))
+}
+#[test]fn encaje_completo(){
+    for a in [0.1,0.56,1.,1.8,8.] {for m in [0,1,3]{
+        let q=Rect::from_min_size(Pos2::ZERO,vec2(210.,180.));
+        let (r,uv)=tile_fit(q,a,m,1.);
+        assert!(q.expand(0.001).contains_rect(r)&&(r.aspect_ratio()-a).abs()<0.001&&uv.size()==vec2(1.,1.));
+    }}
+}
+
+impl App{
+    fn tools(&mut self,ctx:&Context,mut paths:Vec<String>){
+        if self.tool_rx.is_some(){return self.toast(ctx,"Hay una ventana de herramientas abierta",ic::WARN)}
+        let viewing=self.viewer.is_some();
+        let video=self.viewer.as_ref().is_some_and(|v|crate::viewer::motor(v.path()));
+        if paths.is_empty(){return self.toast(ctx,"Selecciona archivos o abre un vídeo",ic::WARN)}
+
+        let mut times=[None;4];
+        if video{if let Some(p)=&self.player{
+            times=["time-pos","duration","ab-loop-a","ab-loop-b"].map(|k|p.f(k));
+            p.pause(true);
+        }}
+        paths.retain(|s|!self.lib.find(s).is_some_and(|i|self.lib.items[i as usize].cloud));
+        if paths.is_empty(){return self.toast(ctx,"Los archivos solo están en la nube",ic::WARN)}
+        let (tx,rx)=std::sync::mpsc::channel();
+        self.tool_rx=Some(rx);
+        let private=self.set.private;
+        let c=ctx.clone();
+        std::thread::spawn(move||{
+            use std::process::{Command,Stdio};
+            use std::os::windows::process::CommandExt;
+            let run=||->std::io::Result<serde_json::Value>{
+                let exe=std::env::current_exe()?;
+                let script=exe.with_file_name("LivTools.py");
+                let py=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs/Python/Python312/python.exe");
+                let mut proc=Command::new(if py.is_file(){py}else{"python.exe".into()}).args(["-X","utf8"]).arg(script)
+                    .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+                serde_json::to_writer(proc.stdin.take().unwrap(),&serde_json::json!({"paths":paths,"viewing":viewing,"private":private,"video":video,"times":times,"data":data_dir()}))?;
+                let result=proc.wait_with_output()?;
+                if !result.status.success(){return Err(std::io::Error::other("Revisa Python, Pillow y LivTools.py"))}
+                Ok(serde_json::from_slice(&result.stdout)?)
+            };
+            let _=tx.send(run().map_err(|e|e.to_string()));c.request_repaint();
+        });
+    }
+    fn finish_tools(&mut self,ctx:&Context){
+        let Some(rx)=&self.tool_rx else{return};
+        let r=match rx.try_recv(){Ok(r)=>r,Err(std::sync::mpsc::TryRecvError::Empty)=>return,_=>Err("Se interrumpió el asistente".into())};
+        self.tool_rx=None;
+        let x=match r{Ok(x)=>x,Err(e)=>return self.toast(ctx,e,ic::WARN)};
+        if let Some(ops)=x["renames"].as_array().filter(|a|!a.is_empty()){
+            for op in ops{
+                if let (Some(a),Some(b))=(op[0].as_str(),op[1].as_str()){
+                    if self.set.favorites.remove(a){self.set.favorites.insert(b.into());}
+                    if let Some(t)=self.set.resume.remove(a){self.set.resume.insert(b.into(),t);}
+                    let d=data_dir().join("Proyectos");
+                    let project=|s:&str|d.join(format!("{:016x}.json",hash_full(s)));
+                    if !project(b).exists(){let _=std::fs::rename(project(a),project(b));}
+                }
+            }
+            self.set.save();self.rescan();
+        }
+        if let Some(t)=x["seek"].as_f64(){
+            if let Some(p)=self.player.as_ref().filter(|_|self.viewer.as_ref().is_some_and(|v|Some(v.path())==x["path"].as_str())){
+                p.seek(t);p.pause(false);
+            }
+        }
+        if let Some(q)=x["queue"].as_array(){
+            let paths:Vec<_>=q.iter().filter_map(|v|v.as_str()).filter(|p|Path::new(p).is_file()).map(String::from).collect();
+            if !paths.is_empty()&&self.viewer.is_none(){self.ensure_player(ctx);self.viewer=Some(Viewer::new(paths,0,None,ctx.input(|i|i.time)));}
+        }
+    }
 }

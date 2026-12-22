@@ -14,6 +14,8 @@ pub enum Msg {
     /// Biblioteca completa o parcial (primera pasada).
     Library { lib: Library, done: bool, secs: f32 },
     Probed(Vec<(u64, probe::Meta)>),
+    /// Lo mismo, de algo que está a la vista o a punto.
+    Near(u64, probe::Meta),
     Changed { upserts: Vec<(String, Item)>, removed: Vec<String> },
     Rescan,
 }
@@ -33,7 +35,7 @@ const SKIP: &[&str] = &[
     "windowsapps", "xboxgames", "application data",
 ];
 /// Carpetas con punto que sí guardan fotos (estados de WhatsApp, escáneres, editores…).
-const DOT_OK: &[&str] = &[".statuses", ".images", ".image", ".media", ".hidden", ".private", ".photos", ".fotos", ".videos", ".video", ".shared", ".camera", ".pictures", ".dcim", ".recycle", ".trash"];
+const DOT_OK: &[&str] = &[".statuses", ".images", ".image", ".media", ".photos", ".fotos", ".videos", ".video", ".shared", ".camera", ".pictures", ".dcim"];
 /// Recursos gráficos de programas: miles de iconos que no son fotos de nadie.
 const RES: &[&str] = &["drawable", "mipmap"];
 
@@ -330,13 +332,13 @@ impl Scanner {
             let lib = build(&parts);
             drop(parts);
             running.store(false, SeqCst);
-            let jobs: Vec<(u64, String, String)> = lib
+            let jobs: Vec<Job> = lib
                 .items
                 .iter()
-                .filter(|i| !i.probed && !i.cloud && i.kind == Kind::Photo)
+                .filter(|i| !i.probed && !i.cloud && (i.kind == Kind::Photo || i.w == 0))
                 .map(|i| {
                     let d = &lib.dirs[i.dir as usize];
-                    (path_hash(d, &i.name), join(d, &i.name), i.name.to_string())
+                    (path_hash(d, &i.name), join(d, &i.name), i.kind == Kind::Video)
                 })
                 .collect();
             let _ = tx.send(Msg::Library { lib, done: true, secs: t0.elapsed().as_secs_f32() });
@@ -385,8 +387,54 @@ impl Scanner {
     }
 }
 
+/// Huella de la ruta, ruta, y si es video.
+pub type Job = (u64, String, bool);
+fn measure(j: &Job) -> probe::Meta {
+    if j.2 { probe::video(Path::new(&j.1)) } else { probe::probe(Path::new(&j.1), "") }
+}
+
+/// Mide enseguida lo que se está a punto de ver; lo último pedido va primero.
+pub struct Near {
+    q: Arc<(Mutex<Vec<Job>>, std::sync::Condvar)>,
+    asked: HashSet<u64>,
+}
+impl Near {
+    pub fn new(tx: Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>) -> Near {
+        let q: Arc<(Mutex<Vec<Job>>, std::sync::Condvar)> = Default::default();
+        for _ in 0..4 {
+            let (q, tx, wake) = (q.clone(), tx.clone(), wake.clone());
+            std::thread::spawn(move || loop {
+                let mut g = q.0.lock().unwrap();
+                let j = loop {
+                    match g.pop() {
+                        Some(j) => break j,
+                        None => g = q.1.wait(g).unwrap(),
+                    }
+                };
+                drop(g);
+                if tx.send(Msg::Near(j.0, measure(&j))).is_err() {
+                    return;
+                }
+                wake();
+            });
+        }
+        Near { q, asked: HashSet::new() }
+    }
+    pub fn forget(&mut self) {
+        self.asked.clear();
+    }
+    /// `ids` en orden de importancia; cada archivo se mide una sola vez.
+    pub fn want(&mut self, ids: impl Iterator<Item = (u64, u32)>, job: impl Fn(u32) -> (String, bool)) {
+        let new: Vec<_> = ids.filter(|(h, _)| self.asked.insert(*h)).map(|(h, i)| (h, job(i))).collect();
+        if !new.is_empty() {
+            self.q.0.lock().unwrap().extend(new.into_iter().rev().map(|(h, (p, v))| (h, p, v)));
+            self.q.1.notify_all();
+        }
+    }
+}
+
 /// Lee dimensiones y fecha EXIF con prioridad de fondo, un puñado de hilos por disco.
-fn probe_all(jobs: Vec<(u64, String, String)>, tx: &Sender<Msg>, wake: &(dyn Fn() + Send + Sync), epoch: &AtomicU64, ep: u64) {
+fn probe_all(jobs: Vec<Job>, tx: &Sender<Msg>, wake: &(dyn Fn() + Send + Sync), epoch: &AtomicU64, ep: u64) {
     let mut by: HashMap<u8, Vec<_>> = HashMap::new();
     for j in jobs {
         by.entry(j.1.as_bytes()[0].to_ascii_uppercase()).or_default().push(j);
@@ -406,7 +454,7 @@ fn probe_all(jobs: Vec<(u64, String, String)>, tx: &Sender<Msg>, wake: &(dyn Fn(
                     let mut last = Instant::now();
                     while epoch.load(Relaxed) == ep {
                         let Some(j) = v.get(next.fetch_add(1, Relaxed)) else { break };
-                        out.push((j.0, probe::probe(Path::new(&j.1), &j.2)));
+                        out.push((j.0, measure(j)));
                         if last.elapsed() > Duration::from_secs(2) {
                             let _ = tx.send(Msg::Probed(std::mem::take(&mut out)));
                             wake();
@@ -445,12 +493,16 @@ pub fn watch(cfg: Arc<Mutex<ScanCfg>>, tx: Sender<Msg>, wake: Arc<dyn Fn() + Sen
             Ok(w) => w,
             Err(_) => return,
         };
-        let roots = { cfg.lock().unwrap().roots.clone() };
-        let roots = if roots.is_empty() { drives().into_iter().filter(|d| d.1 == 3).map(|d| d.0).collect() } else { roots };
-        for r in roots {
-            let _ = w.watch(Path::new(&r), RecursiveMode::Recursive);
-        }
-        while let Ok((p, d)) = erx.recv() {
+        let mut watching:Vec<String>=vec![];
+        loop {
+            let roots=cfg.lock().unwrap().roots.clone();
+            let next=if roots.is_empty(){drives().into_iter().filter(|d| d.1==3).map(|d|d.0).collect()}else{roots};
+            for r in &watching{if !next.contains(r){let _=w.unwatch(Path::new(r));}}
+            for r in &next{if !watching.contains(r){let _=w.watch(Path::new(r),RecursiveMode::Recursive);}}
+            watching=next;
+            let (p,d)=match erx.recv_timeout(Duration::from_secs(3)){
+                Ok(ev)=>ev, Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>break
+            };
             let mut set = HashSet::new();
             let mut rescan = false;
             let t0 = Instant::now();
@@ -509,6 +561,7 @@ mod tests {
     #[test]
     fn filtros() {
         let mut c = ScanCfg::default();
+        for dir in [".hidden",".private",".trash",".recycle"]{assert!(!accepts(&c,&format!("C:\\{dir}\\x.jpg")));}
         assert!(accepts(&c, "C:\\Users\\a\\Pictures\\x.jpg"));
         assert!(!accepts(&c, "C:\\Users\\a\\AppData\\Local\\x.jpg"));
         assert!(!accepts(&c, "C:\\Windows\\x.jpg"));

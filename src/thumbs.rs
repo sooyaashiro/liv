@@ -1,6 +1,6 @@
 //! Miniaturas: caché en disco, grupo de hilos por prioridad y texturas con límite de memoria.
 use crate::model::*;
-use crate::{decode, mpv};
+use crate::{decode, video::Grabber};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -11,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub const SIDE: u32 = 400;
 /// Memoria de vídeo para miniaturas; lo que está a la vista no se quita aunque se pase.
+pub static QUOTA:AtomicU64=AtomicU64::new(2048<<20);
+pub static PRIVATE:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 const BUDGET: usize = 110 << 20;
 
 #[derive(Clone, Copy)]
@@ -23,6 +25,8 @@ struct Rec {
 }
 
 struct Disk {
+    folder:std::path::PathBuf,
+    lease:std::fs::File,
     data: std::fs::File,
     idx: std::fs::File,
     map: HashMap<u64, Rec>,
@@ -31,7 +35,11 @@ struct Disk {
 
 impl Disk {
     fn open() -> Option<Disk> {
-        let d = data_dir();
+        Self::in_folder(data_dir())
+    }
+    fn in_folder(d:std::path::PathBuf)->Option<Disk>{
+        let lease=std::fs::File::options().read(true).write(true).create(true).truncate(false).open(d.join("miniaturas.lock")).ok()?;
+        lease.lock_shared().ok()?;
         let o = |n: &str| std::fs::OpenOptions::new().read(true).append(true).create(true).open(d.join(n)).ok();
         let (data, idx) = (o("miniaturas.bin")?, o("miniaturas.idx")?);
         let end = data.metadata().ok()?.len();
@@ -42,14 +50,14 @@ impl Disk {
             let u8_ = |i: usize| u64::from_le_bytes(r[i..i + 8].try_into().unwrap());
             let rec = Rec { off: u8_(8), len: u4(16), w: u4(20), h: u4(24), dur: f32::from_bits(u4(28)) };
             // los que fallaron otra vez se reintentan: el disco pudo estar ocupado
-            if rec.len > 0 && rec.off + rec.len as u64 <= end {
+            if rec.len > 0 && rec.len < 16_777_216 && rec.off.saturating_add(rec.len as u64) <= end {
                 map.insert(u8_(0), rec);
             }
         }
-        Some(Disk { data, idx, map, end })
+        Some(Disk { folder:d,lease,data, idx, map, end })
     }
     fn put(&mut self, key: u64, jpg: &[u8], w: u32, h: u32, dur: f32) {
-        if self.data.write_all(jpg).is_err() {
+        if PRIVATE.load(Relaxed)||jpg.is_empty()||self.data.metadata().map_or(self.end,|m|m.len())+jpg.len() as u64+self.idx.metadata().map_or(0,|m|m.len())+32>QUOTA.load(Relaxed)||self.data.write_all(jpg).is_err() {
             return;
         }
         // otra ventana puede estar escribiendo a la vez: la posición real, tras escribir, manda
@@ -167,7 +175,7 @@ fn store(sh: &Shared, d: &Done) {
 }
 
 fn worker(sh: Arc<Shared>, tx: Sender<Done>, ctx: egui::Context, video: bool, made: Arc<AtomicU64>) {
-    let mut grab: Option<mpv::Grabber> = None;
+    let mut grab: Option<Grabber> = None;
     loop {
         let r = {
             let mut g = sh.q.lock().unwrap();
@@ -197,7 +205,7 @@ fn worker(sh: Arc<Shared>, tx: Sender<Done>, ctx: egui::Context, video: bool, ma
         };
         let d = if video {
             if grab.is_none() {
-                grab = mpv::Grabber::new(3).ok();
+                grab = Grabber::new(3).ok();
             }
             let Some(gr) = grab.as_mut() else {
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -342,6 +350,44 @@ impl Thumbs {
         let g = self.sh.q.lock().unwrap();
         g.any.len() + g.video.len() + g.busy.len()
     }
+    pub fn clear_disk(&self)->bool{self.repack(false)}
+    pub fn compact(&self)->bool{self.repack(true)}
+    fn repack(&self,retain:bool)->bool{
+        let mut guard=self.sh.disk.lock().unwrap();
+        let Some(d)=guard.as_mut() else{return false};
+        let _=d.lease.unlock();
+        if d.lease.try_lock().is_err(){let _=d.lease.lock_shared();return false}
+        let mut recs:Vec<_>=if retain{d.map.iter().map(|(&k,&v)|(k,v)).collect()}else{vec![]};
+        recs.sort_unstable_by_key(|(_,v)|std::cmp::Reverse(v.off));
+        let cap=QUOTA.load(Relaxed)*3/4;
+        let mut total=0;
+        recs.retain(|(_,v)|{total+=v.len as u64+32;total<=cap});
+        // Copiar hacia el principio en orden ascendente evita pisar el siguiente origen.
+        let result=(||->std::io::Result<()>{
+            std::fs::File::options().write(true).open(d.folder.join("miniaturas.idx"))?.set_len(0)?;
+            d.map.clear();
+            let f=std::fs::File::options().write(true).open(d.folder.join("miniaturas.bin"))?;
+            let mut off=0u64;
+            for (key,mut rec) in recs.into_iter().rev(){
+                let mut bytes=vec![0;rec.len as usize];
+                if d.data.seek_read(&mut bytes,rec.off)?!=bytes.len(){continue}
+                if f.seek_write(&bytes,off)?!=bytes.len(){return Err(std::io::Error::other("Caché incompleta"))}
+                rec.off=off;
+                let mut b=Vec::with_capacity(32);
+                b.extend(key.to_le_bytes());b.extend(off.to_le_bytes());b.extend(rec.len.to_le_bytes());
+                b.extend(rec.w.to_le_bytes());b.extend(rec.h.to_le_bytes());b.extend(rec.dur.to_le_bytes());
+                d.idx.write_all(&b)?;
+                d.map.insert(key,rec);
+                off+=rec.len as u64;
+            }
+            f.set_len(off)?;
+            d.end=off;
+            Ok(())
+        })();
+        let _=d.lease.unlock();let _=d.lease.lock_shared();
+        if let Err(e)=&result {anota(&format!("Compactación: {e}"));}
+        result.is_ok()
+    }
     pub fn cache_size(&self) -> u64 {
         self.sh.disk.lock().unwrap().as_ref().map_or(0, |d| d.end)
     }
@@ -417,4 +463,29 @@ pub fn ambient(img: &ColorImage) -> ColorImage {
         }
     }
     ColorImage::new([m, m], px)
+}
+
+#[test]
+fn compactar_vaciar_y_reabrir(){
+    let dir=std::env::temp_dir().join(format!("liv-cache-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut disk=Disk::in_folder(dir.clone()).unwrap();
+    disk.put(1,b"primero",1,1,0.);
+    disk.put(2,b"segundo",1,1,0.);
+    disk.put(1,b"nuevo",1,1,0.);
+    let cache=Thumbs{
+        sh:Arc::new(Shared{q:Default::default(),cv:Condvar::new(),disk:Mutex::new(Some(disk))}),
+        rx:std::sync::mpsc::channel().1,slots:HashMap::new(),ready:VecDeque::new(),frame:0,last:vec![],made:Arc::new(AtomicU64::new(0))
+    };
+    let other=Disk::in_folder(dir.clone()).unwrap();
+    assert!(!cache.compact());
+    drop(other);
+    assert!(cache.compact());
+    assert_eq!(std::fs::read(dir.join("miniaturas.bin")).unwrap(),b"segundonuevo");
+    assert_eq!(Disk::in_folder(dir.clone()).unwrap().map.len(),2);
+    assert!(cache.clear_disk());
+    assert_eq!(cache.cache_size(),0);
+    drop(cache);
+    assert!(Disk::in_folder(dir.clone()).unwrap().map.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

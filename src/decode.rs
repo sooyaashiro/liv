@@ -1,6 +1,6 @@
-//! Decodificación de imágenes: WIC (rápido, reduce el JPEG mientras lo decodifica), crate `image` y mpv de reserva.
+//! Decodificación de imágenes: WIC (rápido, reduce el JPEG mientras lo decodifica), crate `image` y el motor de video de reserva.
 use crate::model::ext_of;
-use crate::{mpv, probe};
+use crate::{probe, video::Grabber};
 use eframe::egui::{Color32, ColorImage};
 use std::cell::RefCell;
 use std::path::Path;
@@ -21,7 +21,7 @@ thread_local! {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
     };
-    static GRAB: RefCell<Option<mpv::Grabber>> = const { RefCell::new(None) };
+    static GRAB: RefCell<Option<Grabber>> = const { RefCell::new(None) };
 }
 
 fn is_srgb(b: &[u8]) -> bool {
@@ -136,11 +136,11 @@ fn via_image(path: &Path, max: u32) -> Option<Pic> {
     Some(Pic { img: ColorImage::from_rgba_unmultiplied([r.width() as usize, r.height() as usize], &r), w, h })
 }
 
-fn via_mpv(path: &Path, max: u32) -> Option<Pic> {
+fn via_video(path: &Path, max: u32) -> Option<Pic> {
     GRAB.with(|g| {
         let mut g = g.borrow_mut();
         if g.is_none() {
-            *g = mpv::Grabber::new(4).ok();
+            *g = Grabber::new(4).ok();
         }
         let gr = g.as_mut()?;
         let f = gr.grab(path.to_str()?, 0.0, false, max);
@@ -224,18 +224,18 @@ fn svg(path: &Path, max: u32) -> Option<Pic> {
 pub fn decode(path: &Path, max: u32) -> Option<Pic> {
     let e = ext_of(path.to_str()?).to_ascii_lowercase();
     if ["tga", "qoi", "exr", "hdr", "ff", "ppm", "pgm", "pbm", "pnm"].contains(&e.as_str()) {
-        return via_image(path, max).or_else(|| via_mpv(path, max));
+        return via_image(path, max).or_else(|| via_video(path, max));
     }
     if e == "svg" || e == "svgz" {
         return svg(path, max);
     }
     if ["pcx", "sgi", "ras", "xbm", "xpm", "pam", "pfm", "dpx", "jp2", "j2k", "jpx", "jpf", "j2c", "jpc"].contains(&e.as_str()) {
-        return via_mpv(path, max).or_else(|| wic(path, max));
+        return via_video(path, max).or_else(|| wic(path, max));
     }
     if RAW.contains(&e.as_str()) {
         return wic(path, max).or_else(|| embedded(path, max));
     }
-    wic(path, max).or_else(|| via_mpv(path, max)).or_else(|| via_image(path, max))
+    wic(path, max).or_else(|| via_video(path, max)).or_else(|| via_image(path, max))
 }
 
 #[cfg(test)]

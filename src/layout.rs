@@ -28,8 +28,9 @@ pub const GAP: f32 = 6.0;
 const BUCKET: f32 = 512.0;
 
 impl Layout {
+    /// `pin`: aquí empieza una fila pase lo que pase, para que no baile lo que se está viendo.
     /// `groups`: (etiqueta, desde, hasta); `aspect(i)`: ancho/alto del elemento i.
-    pub fn build(groups: &[(String, usize, usize)], aspect: impl Fn(usize) -> f32, mode: Mode, width: f32, size: f32, top: f32) -> Layout {
+    pub fn build(groups: &[(String, usize, usize)], aspect: impl Fn(usize) -> f32, mode: Mode, width: f32, size: f32, top: f32, pin: usize) -> Layout {
         let mut l = Layout::default();
         let mut y = top;
         for (label, a, b) in groups {
@@ -42,7 +43,7 @@ impl Layout {
                     let mut i = *a;
                     while i < *b {
                         let (mut j, mut sum) = (i, 0.0);
-                        while j < *b {
+                        while j < *b && (j != pin || j == i) {
                             let r = aspect(j).clamp(0.45, 3.0);
                             // cierra la fila cuando añadir otra la dejaría más lejos de la altura deseada
                             let gaps = (j - i) as f32 * GAP;
@@ -58,7 +59,7 @@ impl Layout {
                         }
                         let free = width - (j - i - 1) as f32 * GAP;
                         let full = free / sum;
-                        let last = j == *b;
+                        let last = j == *b || j == pin;
                         let h = if last && full > size * 1.25 { size } else { full.min(size * 2.2) };
                         let mut x = 0.0;
                         for k in i..j {
@@ -138,8 +139,15 @@ mod tests {
         let g = vec![("a".into(), 0, 37), ("b".into(), 37, 38), ("c".into(), 38, 400)];
         for mode in [Mode::Justified, Mode::Columns, Mode::Grid] {
             for (w, s) in [(900.0, 200.0), (300.0, 260.0), (1800.0, 90.0)] {
-                let l = Layout::build(&g, asp, mode, w, s, 0.0);
+                let l = Layout::build(&g, asp, mode, w, s, 0.0, usize::MAX);
                 assert_eq!(l.tiles.len(), 400);
+                // fijada una fila, lo de antes puede cambiar de forma sin mover lo de después
+                if mode == Mode::Justified {
+                    let k = 100 + l.tiles[100..].iter().position(|t| t.left() == 0.0).unwrap();
+                    let m = Layout::build(&g, |i| if i < k { 0.7 } else { asp(i) }, mode, w, s, 0.0, k);
+                    let d = m.tiles[k].top() - l.tiles[k].top();
+                    assert!((k..400).all(|i| (m.tiles[i].top() - d - l.tiles[i].top()).abs() < 0.1 && (m.tiles[i].size() - l.tiles[i].size()).length() < 0.1));
+                }
                 for (i, t) in l.tiles.iter().enumerate() {
                     assert!(t.left() >= -0.01 && t.right() <= w + 0.5, "{i} {t:?} {w}");
                     assert!(t.bottom() <= l.height);

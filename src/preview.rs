@@ -1,5 +1,5 @@
 //! Cuadros sueltos bajo demanda: al pasar por un video en la galería o por la barra de tiempo.
-use crate::mpv::Grabber;
+use crate::video::Grabber;
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;

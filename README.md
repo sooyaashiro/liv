@@ -13,16 +13,19 @@
 ## Qué hace
 
 - **Galería de toda la PC.** Explora los discos, guarda un índice y la siguiente vez abre al instante. Muro de fotos, momentos por mes, álbumes automáticos y carpetas; ordenar, agrupar y buscar («marzo 2024»).
-- **Reproductor de video y audio** sobre [libmpv](https://mpv.io): casi cualquier formato, decodificación por la gráfica, HDR, subtítulos, pistas de audio, ecualizador, repetición A–B, cuadro a cuadro y ventana flotante.
+- **Motor de video propio** (FFmpeg lee y decodifica en la gráfica, Direct3D 11 pinta y WASAPI suena): casi cualquier formato, HDR, subtítulos SRT, VTT, ASS y de Blu-ray, pistas de audio, ecualizador, repetición A–B, cuadro a cuadro y ventana flotante.
 - **Muchos formatos de imagen:** JPEG, PNG, WebP, HEIC, AVIF, JPEG XL, TIFF, PSD, SVG, RAW de cámara y más. Algunos dependen de los códecs instalados en Windows.
 - **Editor:** dibujar y anotar (lápiz, pluma, marcador, pincel, 18 formas y texto), recortar con 22 proporciones, enderezar, girar, mejora automática, luz, color, nitidez, viñeta y once filtros. Guarda una copia o reemplaza el original, que va a la papelera.
 - **Examinar texto:** lee lo escrito en una foto con el reconocedor de Windows, sin enviarla a ningún sitio, para seleccionarlo y copiarlo. Los idiomas son los que estén instalados en Windows.
+- **Herramientas (F6):** duplicados y fotos parecidas, exportar, cola, renombrar en serie, marcadores y recorte de video. Usan `LivTools.py`, Python 3.12 con Pillow y, para recortar, `ffmpeg` en el `PATH`.
+- **Biblioteca a medida:** filtros como `tipo:video seg:30 ancho:1920`, búsquedas guardadas como álbumes, carpetas de origen a elegir y modo privado. Está todo en la [guía](Guia-Liv.md).
 - **Aspecto:** claro, u oscuro con fondo de cristal; color, tono e intensidad a elegir.
 
 ## Descargar
 
 1. Baja `liv.exe` de la [última versión](https://github.com/sooyaashiro/liv/releases/latest) y ponlo en una carpeta propia.
-2. Baja el paquete `mpv-dev-x86_64` de [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild/releases/latest), ábrelo y copia `libmpv-2.dll` a esa misma carpeta. Sin ella la galería funciona, pero no los videos ni algunos formatos de imagen.
+2. Baja `ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip` de [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases/latest) (tiene que ser la 8.1) y, de su carpeta `bin`, copia a esa misma carpeta `avcodec-62.dll`, `avformat-62.dll`, `avutil-60.dll`, `swresample-6.dll` y `swscale-9.dll`. Sin ellas la galería funciona, pero no los videos ni algunos formatos de imagen.
+3. Si quieres las herramientas de F6, pon también ahí `LivTools.py`.
 
 El ejecutable no lleva firma digital, así que Windows puede mostrar un aviso la primera vez.
 
@@ -35,13 +38,14 @@ El código de Liv no hace conexiones a internet: no hay cuentas, telemetría ni 
 Hace falta Windows 10 u 11 de 64 bits. El fondo de cristal necesita Windows 11 22H2 o posterior.
 
 1. Instala [Rust](https://rustup.rs) con `x86_64-pc-windows-gnu` y pon [w64devkit](https://github.com/skeeto/w64devkit) en el `PATH`.
-2. Compila:
+2. Descomprime una compilación `gpl-shared` de FFmpeg 8 de [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) y compila:
 
    ```powershell
+   $env:FFMPEG_DIR = 'C:\ruta\a\ffmpeg'
    .\compilar.ps1
    ```
 
-3. Copia `libmpv-2.dll` (por ejemplo, de [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild/releases), paquete `mpv-dev-x86_64`) junto a `target\release\liv.exe`. Sin ella la galería funciona, pero no los videos ni algunos formatos de imagen.
+En `target\release` quedan el ejecutable y las DLL que necesita.
 
 Las pruebas se pasan con `.\compilar.ps1 test`.
 
@@ -73,7 +77,8 @@ La lista completa está en Ajustes.
 | Archivo | Contenido |
 | --- | --- |
 | `src/app.rs`, `src/albums.rs`, `src/layout.rs` | Ventana, galería y álbumes |
-| `src/viewer.rs`, `src/mpv.rs` | Visor y motor de video |
+| `src/viewer.rs` | Visor |
+| `src/video/` | Motor de video: lectura (`ff.c`, `sesion.rs`), imagen (`gpu.rs`, `sombras/`, `puente.rs`), sonido (`audio.rs`), subtítulos (`subs.rs`, `texto.rs`) y ritmo (`mod.rs`) |
 | `src/editor.rs`, `src/edit.rs`, `src/marks.rs` | Interfaz y motor de edición, y anotaciones |
 | `src/ocr.rs`, `src/drag.rs` | Lectura de texto y arrastre a otros programas |
 | `src/scan.rs`, `src/model.rs`, `src/thumbs.rs` | Exploración, índice y miniaturas |
@@ -82,4 +87,4 @@ La lista completa está en Ajustes.
 
 ## Licencia
 
-El código de Liv es [MIT](LICENSE). libmpv no se incluye: tiene su propia licencia (LGPL o GPL según la compilación) y, si repartes Liv junto con una compilación GPL, el conjunto se rige por la GPL.
+El código de Liv es [MIT](LICENSE). FFmpeg no se incluye: tiene su propia licencia (LGPL o GPL según la compilación) y, si repartes Liv junto con una compilación GPL, el conjunto se rige por la GPL.

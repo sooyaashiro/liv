@@ -1,7 +1,7 @@
 //! Motor de edición de fotos: recorte, giro, luz, color y filtros. La vista previa y el guardado usan el mismo cálculo.
 use crate::model::{civil, ext_of, split_path};
 use crate::marks::{self, Mark};
-use crate::{decode, probe, winutil};
+use crate::{decode, probe};
 use eframe::egui::{Color32, ColorImage, Context};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
@@ -22,6 +22,7 @@ pub const MAT: usize = 11;
 const N: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Params {
     /// voltear en horizontal, luego cuartos de vuelta a la derecha, luego `ang` grados
     pub flip: bool,
@@ -66,6 +67,7 @@ pub const FILTERS: [Filter; 12] = [
 
 /// Transformación afín: x' = a·x + b·y + c ; y' = d·x + e·y + f
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Aff(pub [f32; 6]);
 impl Aff {
     #[inline]
@@ -573,16 +575,18 @@ fn write(path: &str, to: &Path, img: &ColorImage, png: bool) -> Result<(), Strin
     e.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())
 }
 
-/// Guarda el resultado y devuelve la ruta. `replace`: el original va antes a la papelera.
+/// Guarda el resultado y devuelve la ruta. `replace`: se valida y sustituye con respaldo antes de reciclar.
 pub fn save(path: &str, p: &Params, marks: &[Mark], full: (u32, u32), replace: bool) -> Result<String, String> {
+    let old = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
     let pic = decode::decode(Path::new(path), if ext_of(path).eq_ignore_ascii_case("svg") { 4096 } else { 60_000 }).ok_or("no se pudo leer la foto")?;
     let out = finish(&Src::new(pic.img), p, marks, full);
     let (dir, name) = split_path(path);
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     let png = ext.eq_ignore_ascii_case("png") || (!rewritable(path) && out.pixels().iter().any(|c| c.a() < 255));
     let ext = if rewritable(path) { ext } else if png { "png" } else { "jpg" };
-    let old = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-    let tmp = format!("{dir}\\~liv-{}.tmp", std::process::id());
+
+    let tmp = format!("{dir}\\~liv-{}-{}.tmp", std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let mut keep=false;
     let done = (|| {
         write(path, Path::new(&tmp), &out, png)?;
         if let (Some(t), Ok(f)) = (old, std::fs::File::options().write(true).open(&tmp)) {
@@ -590,10 +594,17 @@ pub fn save(path: &str, p: &Params, marks: &[Mark], full: (u32, u32), replace: b
             let _ = f.set_modified(t + std::time::Duration::from_secs(1));
         }
         if replace {
-            if !winutil::trash(&[path.to_string()]) || Path::new(path).exists() {
-                return Err("el original no se pudo enviar a la papelera; no se cambió nada".to_string());
-            }
-            std::fs::rename(&tmp, path).map_err(|e| format!("{e}. El original está en la papelera"))?;
+            use windows::{core::HSTRING,Win32::Storage::FileSystem::*};
+            std::fs::File::options().write(true).open(&tmp).and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
+            let check=decode::decode(Path::new(&tmp), 128);
+            if check.is_none(){return Err("No se pudo validar la copia. Se conserva el original".into());}
+            if old.is_none()||std::fs::metadata(path).and_then(|m|m.modified()).ok()!=old{return Err("El original cambió durante el guardado".into());}
+            let backup=format!("{tmp}.original.{ext}");
+            keep=true;
+            unsafe {ReplaceFileW(&HSTRING::from(path),&HSTRING::from(&tmp),&HSTRING::from(&backup),REPLACE_FILE_FLAGS(0),None,None)}
+                .map_err(|e|format!("No se completó el reemplazo. Revisa {tmp} y {backup}. {e}"))?;
+            #[cfg(not(test))]
+            if !crate::winutil::trash(&[backup.clone()]) {crate::model::anota("Se conservó una copia .original junto a la imagen");}
             return Ok(path.to_string());
         }
         let mut n = 1;
@@ -603,10 +614,11 @@ pub fn save(path: &str, p: &Params, marks: &[Mark], full: (u32, u32), replace: b
             if Path::new(&to).exists() {
                 continue;
             }
-            return std::fs::rename(&tmp, &to).map(|_| to).map_err(|e| e.to_string());
+            use windows::{core::HSTRING,Win32::Storage::FileSystem::MoveFileW};
+            return unsafe{MoveFileW(&HSTRING::from(&tmp),&HSTRING::from(&to))}.map(|_|to).map_err(|e|e.to_string());
         }
     })();
-    if done.is_err() {
+    if done.is_err() && !keep {
         let _ = std::fs::remove_file(&tmp);
     }
     done
@@ -771,6 +783,11 @@ mod tests {
         assert_eq!(imagesize::size(&r).map(|s| (s.width, s.height)).unwrap(), (40, 32));
         assert!(save(&f, &p, &[], (1, 1), false).unwrap().ends_with("IMG (editada 2).jpg"));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "no deben quedar temporales");
+        let original=std::fs::read(&f).unwrap();
+        save(&f,&p,&[],(1,1),true).unwrap();
+        let backup=std::fs::read_dir(&d).unwrap().flatten().find(|f|f.file_name().to_string_lossy().contains(".original.")).unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(),original);
+        assert_ne!(std::fs::read(&f).unwrap(),original);
         std::fs::remove_dir_all(&d).unwrap();
     }
     /// Con `LIV_GRANDE=foto`: tiempos reales de abrir, mover un ajuste y guardar.
