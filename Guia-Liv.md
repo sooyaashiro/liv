@@ -1,4 +1,4 @@
-# Liv 0.3.5 · Guía de la actualización
+# Liv 0.3.6 · Guía de la actualización
 
 ## Motor de video propio
 
@@ -30,7 +30,7 @@ Combina nombres, carpetas y fechas con filtros. Por ejemplo, escribe **tipo:vide
 
 En Biblioteca puedes limitar las carpetas y discos de origen. Una lista vacía vuelve a la exploración general. Al ocultar carpetas o cambiar de origen espera a que termine la exploración. Las carpetas .private, .hidden, .trash y .recycle se omiten de forma predeterminada. Incluir carpetas del sistema y ocultas amplía ese alcance.
 
-El modo privado evita reanudar vídeos, registrar posiciones nuevas y escribir miniaturas nuevas en disco. Conserva el índice, las preferencias y los favoritos. Los marcadores privados duran hasta cerrar Herramientas. Los proyectos y exportaciones que guardes expresamente sí se escriben en disco. Para quitar datos anteriores usa Borrar historial y Vaciar caché. La cuota inicial es de 2048 MiB y detiene nuevas escrituras al llenarse. Compactar elimina entradas antiguas o repetidas y conserva hasta el 75 % del límite. Cierra otras ventanas de Liv antes de compactar.
+El modo privado evita reanudar vídeos, registrar posiciones nuevas y escribir miniaturas nuevas en disco. Conserva el índice, las preferencias y los favoritos. Los marcadores privados duran hasta cerrar Herramientas. Los proyectos y exportaciones que guardes expresamente sí se escriben en disco. Para quitar datos anteriores usa Borrar historial y Vaciar caché. La cuota inicial es de 2048 MiB y, al llenarse, suelta las miniaturas más antiguas sin reescribir las demás. Compactar elimina entradas antiguas o repetidas y conserva hasta el 75 % del límite. Cierra otras ventanas de Liv antes de compactar.
 
 ## Herramientas
 

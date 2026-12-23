@@ -866,6 +866,7 @@ impl App {
                     v.slide = None;
                 } else {
                     self.step(v, 1, now);
+                    ctx.request_repaint();
                 }
             } else {
                 ctx.request_repaint_after_secs((s - now) as f32);
@@ -985,6 +986,8 @@ impl App {
             let next = v.beside(1, self.set.only_video).map_or(false, |n| film(&v.paths[n]));
             if self.set.autonext && next {
                 self.step(v, 1, now);
+                // se carga en el próximo cuadro, y sin tocar nada no habría próximo cuadro
+                ctx.request_repaint();
             }
         }
     }

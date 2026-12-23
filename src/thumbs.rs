@@ -31,6 +31,22 @@ struct Disk {
     idx: std::fs::File,
     map: HashMap<u64, Rec>,
     end: u64,
+    /// Lo anterior a este punto ya se soltó: el archivo tiene ahí un hueco que no ocupa disco.
+    base: u64,
+}
+
+/// Convierte el principio del archivo en un hueco. No mueve ni reescribe nada de lo que queda.
+fn hollow(file: &std::path::Path, to: u64) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, System::IO::DeviceIoControl};
+    const SPARSE: u32 = 0x900C4;
+    const ZERO: u32 = 0x980C8;
+    let Ok(f) = std::fs::File::options().write(true).open(file) else { return false };
+    let (h, range, mut n) = (HANDLE(f.as_raw_handle() as _), [0u64, to], 0);
+    unsafe {
+        DeviceIoControl(h, SPARSE, None, 0, None, 0, Some(&mut n), None).is_ok()
+            && DeviceIoControl(h, ZERO, Some(range.as_ptr() as _), 16, None, 0, Some(&mut n), None).is_ok()
+    }
 }
 
 impl Disk {
@@ -45,19 +61,44 @@ impl Disk {
         let end = data.metadata().ok()?.len();
         let b = std::fs::read(d.join("miniaturas.idx")).ok()?;
         let mut map = HashMap::with_capacity(b.len() / 32);
+        let mut base = 0;
         for r in b.chunks_exact(32) {
             let u4 = |i: usize| u32::from_le_bytes(r[i..i + 4].try_into().unwrap());
             let u8_ = |i: usize| u64::from_le_bytes(r[i..i + 8].try_into().unwrap());
             let rec = Rec { off: u8_(8), len: u4(16), w: u4(20), h: u4(24), dur: f32::from_bits(u4(28)) };
+            // sin clave ni tamaño: hasta dónde llega el hueco
+            if u8_(0) == 0 && rec.len == 0 && rec.off <= end {
+                base = base.max(rec.off);
+            }
             // los que fallaron otra vez se reintentan: el disco pudo estar ocupado
             if rec.len > 0 && rec.len < 16_777_216 && rec.off.saturating_add(rec.len as u64) <= end {
                 map.insert(u8_(0), rec);
             }
         }
-        Some(Disk { folder:d,lease,data, idx, map, end })
+        map.retain(|_, r: &mut Rec| r.off >= base);
+        Some(Disk { folder:d,lease,data, idx, map, end, base })
+    }
+    /// Hay sitio para `more` bytes. Si la caché está llena, suelta de una vez el octavo más antiguo.
+    fn room(&mut self, more: u64) -> bool {
+        let quota = QUOTA.load(Relaxed);
+        let end = self.data.metadata().map_or(self.end, |m| m.len());
+        let index = self.idx.metadata().map_or(0, |m| m.len()) + 32;
+        if end - self.base.min(end) + more + index <= quota {
+            return true;
+        }
+        let keep = (quota - quota / 8).saturating_sub(index + more);
+        let to = end.saturating_sub(keep) >> 16 << 16; // el disco suelta bloques enteros
+        if keep == 0 || to <= self.base || !hollow(&self.folder.join("miniaturas.bin"), to) {
+            return false;
+        }
+        self.base = to;
+        self.map.retain(|_, r| r.off >= to);
+        let mut b = [0; 32];
+        b[8..16].copy_from_slice(&to.to_le_bytes());
+        self.idx.write_all(&b).is_ok()
     }
     fn put(&mut self, key: u64, jpg: &[u8], w: u32, h: u32, dur: f32) {
-        if PRIVATE.load(Relaxed)||jpg.is_empty()||self.data.metadata().map_or(self.end,|m|m.len())+jpg.len() as u64+self.idx.metadata().map_or(0,|m|m.len())+32>QUOTA.load(Relaxed)||self.data.write_all(jpg).is_err() {
+        if PRIVATE.load(Relaxed)||jpg.is_empty()||!self.room(jpg.len() as u64)||self.data.write_all(jpg).is_err() {
             return;
         }
         // otra ventana puede estar escribiendo a la vez: la posición real, tras escribir, manda
@@ -382,6 +423,7 @@ impl Thumbs {
             }
             f.set_len(off)?;
             d.end=off;
+            d.base=0;
             Ok(())
         })();
         let _=d.lease.unlock();let _=d.lease.lock_shared();
@@ -389,7 +431,7 @@ impl Thumbs {
         result.is_ok()
     }
     pub fn cache_size(&self) -> u64 {
-        self.sh.disk.lock().unwrap().as_ref().map_or(0, |d| d.end)
+        self.sh.disk.lock().unwrap().as_ref().map_or(0, |d| d.end - d.base.min(d.end))
     }
 }
 
@@ -487,5 +529,40 @@ fn compactar_vaciar_y_reabrir(){
     assert_eq!(cache.cache_size(),0);
     drop(cache);
     assert!(Disk::in_folder(dir.clone()).unwrap().map.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Llena varias veces el límite: el disco ocupado no lo pasa y lo reciente sigue ahí, también al reabrir.
+#[test]
+fn al_llenarse_suelta_lo_antiguo(){
+    use std::os::windows::io::AsRawHandle;
+    let dir=std::env::temp_dir().join(format!("liv-lleno-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d=Disk::in_folder(dir.clone()).unwrap();
+    let old=QUOTA.swap(4<<20,Relaxed);
+    let body=|k:u64|vec![(k%250+1) as u8;20_000];
+    for k in 1..=1000 {d.put(k,&body(k),1,1,0.);}
+    let used=|d:&Disk|{
+        let mut i=windows::Win32::Storage::FileSystem::FILE_STANDARD_INFO::default();
+        unsafe{windows::Win32::Storage::FileSystem::GetFileInformationByHandleEx(windows::Win32::Foundation::HANDLE(d.data.as_raw_handle() as _),windows::Win32::Storage::FileSystem::FileStandardInfo,&mut i as *mut _ as _,std::mem::size_of_val(&i) as u32)}.unwrap();
+        i.AllocationSize as u64
+    };
+    let check=|d:&Disk|{
+        assert!(d.map.len()>150&&d.map.contains_key(&1000)&&!d.map.contains_key(&1),"{}",d.map.len());
+        for (&k,r) in &d.map{
+            let mut b=vec![0;r.len as usize];
+            d.data.seek_read(&mut b,r.off).unwrap();
+            assert!(b==body(k));
+        }
+    };
+    check(&d);
+    assert!(used(&d)<=(4<<20)+(1<<17),"{}",used(&d));
+    let n=d.map.len();
+    drop(d);
+    let d=Disk::in_folder(dir.clone()).unwrap();
+    assert_eq!(d.map.len(),n);
+    check(&d);
+    QUOTA.store(old,Relaxed);
+    drop(d);
     std::fs::remove_dir_all(&dir).unwrap();
 }

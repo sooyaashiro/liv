@@ -507,7 +507,7 @@ impl App {
         } else if self.soft_dirty {
             ctx.request_repaint_after_secs(0.25);
         }
-        if still && self.lib_dirty.map_or(false, |t| t.elapsed().as_secs() > 120) {
+        if still && self.loaded && self.lib_dirty.map_or(false, |t| t.elapsed().as_secs() > 120) {
             self.save_lib();
         }
     }
@@ -520,7 +520,7 @@ impl App {
         self.lib_dirty = None;
         let l = self.lib.snapshot();
         std::thread::spawn(move || {
-            let _ = l.save(&data_dir().join("indice.bin"));
+            let _ = l.update(&data_dir().join("indice.bin"));
         });
     }
 
@@ -2485,7 +2485,7 @@ impl App {
         if ui.add(egui::Slider::new(&mut self.set.quota,64..=32768).logarithmic(true).text("Límite de miniaturas (MiB)")).changed(){
             crate::thumbs::QUOTA.store((self.set.quota as u64)<<20,std::sync::atomic::Ordering::Relaxed);
         }
-        ui.label("Al llegar al límite se detienen las escrituras. Vacía la caché para liberar espacio.");
+        ui.label("Al llegar al límite se sueltan las más antiguas, sin reescribir el resto.");
         ui.separator();
         let r = row(ui, "Ignorar imágenes pequeñas", "Oculta iconos y recortes por debajo de este peso");
         let q = right(r, 200.0);
@@ -3093,8 +3093,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.remember_pos();
         self.set.save();
-        if self.lib_dirty.is_some() {
-            let _ = self.lib.save(&data_dir().join("indice.bin"));
+        // abierta sólo para ver un archivo, la biblioteca no se ha leído: guardarla la dejaría casi vacía
+        if self.loaded && self.lib_dirty.is_some() {
+            let _ = self.lib.update(&data_dir().join("indice.bin"));
         }
         winutil::keep_awake(false);
         anota(&format!("cerrada tras {:.1} s ({})", self.t0.elapsed().as_secs_f32(), if self.asked_close { "botón cerrar" } else { "desde fuera: Alt+F4, barra de tareas o Windows" }));

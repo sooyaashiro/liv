@@ -395,6 +395,10 @@ impl Core {
             }
             self.last_v = v;
         }
+        // tras el último cuadro ya no hay otro que despierte a la ventana: hay que volver solos a ver si terminó
+        if due == f64::MAX && self.moving() && !self.first {
+            due = now + 0.02;
+        }
         due
     }
     /// Apareció el cuadro que se esperaba tras abrir o saltar.
