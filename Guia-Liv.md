@@ -1,4 +1,4 @@
-# Liv 0.3.7 · Guía de la actualización
+# Liv 0.3.8 · Guía de la actualización
 
 ## Motor de video propio
 

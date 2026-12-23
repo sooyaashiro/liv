@@ -35,7 +35,7 @@ if($Prueba){
     $public="$dist\test-public.b64"
     [IO.File]::WriteAllText($public,[Convert]::ToBase64String($rsa.ExportParameters($false).Modulus))
 }else{
-    $key=[Security.Cryptography.CngKey]::Open('Liv.GitHub.Updates.v1')
+    $key=[Security.Cryptography.CngKey]::Open('Liv.GitHub.Updates.v2')
     $rsa=[Security.Cryptography.RSACng]::new($key)
 }
 try{

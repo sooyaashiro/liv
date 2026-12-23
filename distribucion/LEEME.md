@@ -38,6 +38,6 @@ Usa una compilación de fin de mes: el proveedor guarda las mensuales dos años 
 
 ## La clave
 
-`Liv.GitHub.Updates.v1` está en el almacén de claves de Windows y no se puede exportar. Se pierde al reinstalar Windows o borrar el perfil. En ese caso hay que crear otra, cambiar `public.b64` y pedir a cada persona que baje el instalador nuevo una vez: el canal no acepta la clave nueva por sí solo, pero el instalador sí repone la instalación.
+`Liv.GitHub.Updates.v2` está en el almacén de claves de Windows y no se puede exportar desde ahí. Se crea con `actualizar/Clave.ps1 -Crear`, que deja una copia cifrada con contraseña en un zip; `Clave.ps1 -Restaurar` la repone en otro equipo. Guarda la contraseña lejos del zip. Sin la clave ni la copia hay que crear otra, cambiar `public.b64` y pedir a cada persona que baje el instalador nuevo una vez: el canal no acepta la clave nueva por sí solo, pero el instalador sí repone la instalación. Así ocurrió en la 0.3.8, que dejó atrás la clave `v1`.
 
 El iniciador no se actualiza solo. Si cambia `LivChannel.cs`, la corrección llega al ejecutar el instalador nuevo.

@@ -1,4 +1,4 @@
-# Licencias de Liv 0.3.7 para Windows x64
+# Licencias de Liv 0.3.8 para Windows x64
 
 ## Contenido de la entrega
 
