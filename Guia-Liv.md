@@ -1,4 +1,4 @@
-# Liv 0.3.6 · Guía de la actualización
+# Liv 0.3.7 · Guía de la actualización
 
 ## Motor de video propio
 
@@ -22,7 +22,7 @@ En la barra superior, el cuarto icono de distribución (un rectángulo dentro de
 | Recuperar el proyecto asociado al original | Ctrl + O en el editor |
 | Guardar una copia renderizada | Ctrl + S en el editor |
 
-En Ajustes → Atajos se pueden reasignar las tres teclas de función. Si eliges una que ya se usa, las acciones intercambian teclas. Esc cierra primero los controles activos. La ventana flotante conserva sus controles propios.
+En Ajustes → Atajos se pueden reasignar las tres teclas de función. Si eliges una que ya se usa, las acciones intercambian teclas. Esc cierra primero los controles activos. La ventana flotante conserva sus controles propios y un corazón para marcar el video como favorito (también con L).
 
 ## Biblioteca
 

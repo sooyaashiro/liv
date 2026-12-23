@@ -2612,7 +2612,7 @@ impl App {
         let k = ease_out(t / 0.25) * (1.0 - ((t - 2.5) / 0.3).clamp(0.0, 1.0));
         let mut p = ui.painter().clone();
         p.set_opacity(k);
-        let g = elide(&p, s, semi(13.0), th.text, full.width() - 120.0);
+        let g = elide(&p, s, semi(13.0), th.text, full.width() - 84.0);
         let w = g.size().x + 60.0;
         let r = Rect::from_center_size(pos2(full.center().x, full.bottom() - 118.0 + (1.0 - k) * 14.0), vec2(w, 40.0));
         shadow(&p, r, 20, 24, th.shadow);

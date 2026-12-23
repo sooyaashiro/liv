@@ -1042,17 +1042,22 @@ impl App {
             }
             return;
         }
+        let fav = self.is_fav(path);
+        let heart = if fav { ic::HEART_FILL } else { ic::HEART };
         if pip {
+            // arriba a la derecha cabe siempre, también con un video vertical
+            if ibtn(ui, th, b(bar.right() - 28.0), "vfav", heart, if fav { "Quitar de favoritos (L)" } else { "Añadir a favoritos (L)" }, Btn { active: fav, ..Default::default() }).clicked() {
+                self.act(&ctx, Act::Fav, vec![path.into()]);
+            }
             return;
         }
         let right = if panel { bar.right() - 8.0 } else { self.window_buttons(ui, th, bar) };
         let mut x = right - 24.0;
-        let fav = self.is_fav(path);
         let mut act = None;
         for (id, ico, tip, on, a) in [
             ("vdel", ic::TRASH, "Enviar a la papelera (Supr)", false, 1),
             ("vinf", ic::INFO, "Detalles (I)", v.tab == Some(4), 2),
-            ("vfav", if fav { ic::HEART_FILL } else { ic::HEART }, "Favorito (L)", fav, 3),
+            ("vfav", heart, "Favorito (L)", fav, 3),
         ] {
             if ibtn(ui, th, b(x), id, ico, tip, Btn { active: on, ..Default::default() }).clicked() {
                 act = Some(a);
