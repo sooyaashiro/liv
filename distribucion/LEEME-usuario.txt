@@ -1,4 +1,4 @@
-Liv 0.3.3 para Windows x64
+Liv 0.3.4 para Windows x64
 
 Abre Liv desde el acceso directo del instalador. Si ya tenías otro acceso, usa Liv (actualizable).
 En Ajustes puedes controlar la comprobación diaria. F6 abre Herramientas y F8 los marcadores del vídeo.

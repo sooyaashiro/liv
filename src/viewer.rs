@@ -445,10 +445,10 @@ impl App {
     }
 
     fn fullscreen(ctx: &Context) -> bool {
-        ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+        Self::is_full(ctx)
     }
     fn toggle_full(ctx: &Context) {
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!Self::fullscreen(ctx)));
+        Self::set_full(ctx, !Self::is_full(ctx));
     }
 
     fn toggle_pip(&mut self, ctx: &Context, v: &mut Viewer) {
@@ -461,7 +461,7 @@ impl App {
             None => {
                 let size = ctx.input(|i| i.viewport().inner_rect).map_or(vec2(1200.0, 800.0), |r| r.size());
                 if Self::fullscreen(ctx) {
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                    Self::set_full(ctx, false);
                 }
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
                 v.tab = None;
@@ -499,7 +499,7 @@ impl App {
             p.stop(false);
         }
         if Self::fullscreen(ctx) {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            Self::set_full(ctx, false);
         }
         if self.pip.is_some() {
             self.toggle_pip(ctx, v);
@@ -1042,7 +1042,7 @@ impl App {
         if pip {
             return;
         }
-        let right = if panel || Self::fullscreen(&ctx) { bar.right() - 8.0 } else { self.window_buttons(ui, th, bar) };
+        let right = if panel { bar.right() - 8.0 } else { self.window_buttons(ui, th, bar) };
         let mut x = right - 24.0;
         let fav = self.is_fav(path);
         let mut act = None;

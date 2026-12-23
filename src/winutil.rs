@@ -16,10 +16,36 @@ pub fn hwnd() -> Option<HWND> {
     (pid == std::process::id()).then_some(h)
 }
 
-pub fn round_corners(h: HWND) {
-    let v = DWMWCP_ROUND;
+/// Esquinas redondeadas y contorno fino de Windows. A pantalla completa sobran: dejarían ver el fondo.
+pub fn edges(h: HWND, full: bool) {
+    let v = if full { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+    let c: u32 = if full { DWMWA_COLOR_NONE } else { DWMWA_COLOR_DEFAULT };
     unsafe {
         let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as *const _, 4);
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &c as *const _ as *const _, 4);
+    }
+    animate(h, true);
+}
+/// La ventana va a ocupar la pantalla entera (o deja de hacerlo).
+pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// winit baja el contenido un píxel para que Windows dibuje la sombra. A pantalla completa esa fila
+/// de arriba enseñaría el escritorio: el contenido tiene que ocupar la ventana entera.
+pub fn cover_all(h: HWND) {
+    unsafe extern "system" fn hook(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        if msg == WM_NCCALCSIZE && w.0 != 0 && FULL.load(std::sync::atomic::Ordering::Relaxed) {
+            return LRESULT(0);
+        }
+        unsafe { DefSubclassProc(h, msg, w, l) }
+    }
+    unsafe {
+        let _ = SetWindowSubclass(h, Some(hook), 1, 0);
+    }
+}
+/// Animaciones de Windows al agrandar o restaurar la ventana.
+pub fn animate(h: HWND, on: bool) {
+    let off: i32 = !on as i32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
     }
 }
 

@@ -190,6 +190,8 @@ pub struct App {
     exif_for: String,
     lib_dirty: Option<Instant>,
     cornered: bool,
+    /// sin esquinas ni contorno, por estar a pantalla completa
+    edgeless: bool,
     small: bool,
     hwnd: Option<windows::Win32::Foundation::HWND>,
     /// material pedido a Windows y si no lo admite
@@ -324,6 +326,7 @@ impl App {
             exif_for: String::new(),
             lib_dirty: None,
             cornered: false,
+            edgeless: false,
             small: false,
             hwnd: None,
             glass: None,
@@ -1033,10 +1036,37 @@ impl App {
         }
     }
 
+    pub fn is_full(ctx: &Context) -> bool {
+        ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+    }
+    /// Entra o sale de pantalla completa. Una ventana maximizada no puede tapar la barra de tareas:
+    /// hay que restaurarla antes, y volver a maximizarla al salir.
+    pub fn set_full(ctx: &Context, on: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        static WAS_MAX: AtomicBool = AtomicBool::new(false);
+        if on == Self::is_full(ctx) {
+            return;
+        }
+        let max = if on { ctx.input(|i| i.viewport().maximized.unwrap_or(false)) } else { WAS_MAX.load(Relaxed) };
+        WAS_MAX.store(on && max, Relaxed);
+        winutil::FULL.store(on, Relaxed);
+        if let Some(h) = winutil::hwnd().filter(|_| max) {
+            winutil::animate(h, false); // que no se vea el paso intermedio
+        }
+        if on && max {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+        if !on && max {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
+    }
+
     /// Botones de ventana; devuelve el borde izquierdo que ocupan.
     pub fn window_buttons(&mut self, ui: &mut Ui, th: &Theme, r: Rect) -> f32 {
         let w = 44.0;
-        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let fs = Self::is_full(ui.ctx());
+        let max = fs || ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let at = |k: f32| Rect::from_min_size(pos2(r.right() - w * k, r.top()), vec2(w, 48.0));
         let o = Btn { size: 10.0, ..Default::default() };
         if ibtn(ui, th, at(1.0), "wc", ic::CLOSE, "", Btn { danger: true, ..o }).clicked() {
@@ -1044,7 +1074,11 @@ impl App {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
         if ibtn(ui, th, at(2.0), "wx", if max { ic::RESTORE } else { ic::MAX }, "", o).clicked() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!max));
+            if fs {
+                Self::set_full(ui.ctx(), false);
+            } else {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!max));
+            }
         }
         if ibtn(ui, th, at(3.0), "wm", ic::MIN, "", o).clicked() {
             ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -1054,6 +1088,12 @@ impl App {
 
     pub fn drag_area(&self, ui: &mut Ui, r: Rect, id: &str) {
         let d = ui.interact(r, ui.scope_id().with(id), Sense::click_and_drag());
+        if Self::is_full(ui.ctx()) {
+            if d.double_clicked() {
+                Self::set_full(ui.ctx(), false);
+            }
+            return;
+        }
         if d.drag_started_by(PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
@@ -2825,6 +2865,8 @@ impl App {
                     self.inject.push(Event::PointerMoved(pos));
                     self.inject2 = vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: a == "pulsa", modifiers: Modifiers::NONE }];
                 }
+                "maximiza" => ctx.send_viewport_cmd(ViewportCommand::Maximized(num > 0.0)),
+                "ventana" => eprintln!("[{b}] {:?} maximizada {:?} completa {}", ctx.content_rect().size(), ctx.input(|i| i.viewport().maximized), Self::is_full(ctx)),
                 "fin" => ctx.send_viewport_cmd(ViewportCommand::Close),
                 _ => eprintln!("paso desconocido: {c}"),
             }
@@ -2900,11 +2942,17 @@ impl eframe::App for App {
         let full = ui.max_rect();
         if !self.cornered {
             if let Some(h) = winutil::hwnd() {
-                winutil::round_corners(h);
+                winutil::edges(h, false);
+                winutil::cover_all(h);
                 self.hwnd = Some(h);
                 self.cornered = true;
                 eprintln!("ventana lista a los {:.0} ms", self.t0.elapsed().as_secs_f64() * 1e3);
             }
+        }
+        let fs = Self::is_full(&ctx);
+        if let Some(h) = self.hwnd.filter(|_| fs != self.edgeless) {
+            winutil::edges(h, fs);
+            self.edgeless = fs;
         }
         // tema con transición
         let dark = match self.set.theme {
@@ -2963,7 +3011,7 @@ impl eframe::App for App {
             let full_key=ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::Key{key,pressed:true,repeat:false,modifiers,..} if modifiers.is_none() && Some(*key)==Key::from_name(&format!("F{}",self.set.hotkeys[0])))));
             let fs=ctx.input(|i|i.viewport().fullscreen.unwrap_or(false));
             if full_key || (fs && self.viewer.is_none() && ctx.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Escape))){
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fs));
+                Self::set_full(&ctx,!fs);
             }
         }
         // Alt+flechas y la tecla «atrás» que envían algunos ratones hacen lo mismo que los botones laterales
