@@ -206,10 +206,28 @@ pub fn fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
         .clone()
 }
 
+/// Un SVG sólo puede incluir imágenes de su propia carpeta. Si no, un archivo preparado podría hacer que
+/// Liv leyera otros sitios del disco o abriera `\\servidor\…`, y Windows se identificaría ante ese servidor.
+pub fn svg_options(dir: Option<&Path>) -> resvg::usvg::Options<'static> {
+    use resvg::usvg::{ImageHrefResolver, Options};
+    let usual = ImageHrefResolver::default_string_resolver();
+    let near = move |href: &str, o: &Options| {
+        let name = href.strip_prefix("./").unwrap_or(href);
+        let plain = !name.is_empty() && !name.contains([':', '\\']) && Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        (plain && o.resources_dir.is_some()).then(|| usual(name, o)).flatten()
+    };
+    Options {
+        fontdb: fonts(),
+        resources_dir: dir.map(|p| p.into()),
+        image_href_resolver: ImageHrefResolver { resolve_data: ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(near) },
+        ..Default::default()
+    }
+}
+
 fn svg(path: &Path, max: u32) -> Option<Pic> {
     use resvg::{tiny_skia, usvg};
     let b = std::fs::read(path).ok()?;
-    let o = usvg::Options { fontdb: fonts(), resources_dir: path.parent().map(|p| p.into()), ..Default::default() };
+    let o = svg_options(path.parent());
     let t = usvg::Tree::from_data(&b, &o).ok()?;
     let (w, h) = (t.size().width(), t.size().height());
     // es vectorial: se dibuja al tamaño pedido, sin perder nitidez
@@ -253,5 +271,36 @@ mod tests {
         assert_eq!(g(8), [3, 6, 2, 5, 1, 4]); // 90° a la izquierda
         assert_eq!(g(5), [1, 4, 2, 5, 3, 6]); // transpuesta
         assert_eq!(g(7), [6, 3, 5, 2, 4, 1]);
+    }
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+
+    /// Lo de su carpeta se dibuja; lo de fuera, por la vía que sea, no.
+    #[test]
+    fn un_svg_no_sale_de_su_carpeta() {
+        let base = std::env::temp_dir().join(format!("liv-svg-{}", std::process::id()));
+        let (dir, other) = (base.join("a/sub"), base.join("fuera"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        for f in [base.join("a/roja.png"), dir.join("roja.png"), other.join("roja.png")] {
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(f).unwrap();
+        }
+        let out = other.join("roja.png").to_str().unwrap().to_string();
+        let unc = format!("\\\\localhost\\{}", out.replacen(':', "$", 1));
+        let unc2 = unc.replace('\\', "/");
+        let draw = |href: &str| {
+            let f = base.join("a/x.svg");
+            std::fs::write(&f, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image href="{href}" width="8" height="8"/></svg>"#)).unwrap();
+            let p = decode(&f, 8).unwrap();
+            p.img.pixels()[27].g() < 100
+        };
+        assert!(draw("roja.png") && draw("./roja.png") && draw("sub/roja.png"));
+        for h in [out.as_str(), &out.replace('\\', "/"), "../fuera/roja.png", "sub/../../fuera/roja.png", "..\\fuera\\roja.png", &unc, &unc2, &format!("file:///{out}"), "/fuera/roja.png"] {
+            assert!(!draw(h), "{h}");
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 }

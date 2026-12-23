@@ -163,7 +163,7 @@ impl Mark {
             s += &format!(r##"<text xml:space="preserve" x="0" y="{}" font-family="Segoe UI" font-weight="600" font-size="{}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{}">{}</text>"##, self.w * (0.95 + 1.22 * i as f32), self.w, self.op, esc(l));
         }
         s += "</svg>";
-        usvg::Tree::from_str(&s, &usvg::Options { fontdb: decode::fonts(), ..Default::default() }).ok()
+        usvg::Tree::from_str(&s, &decode::svg_options(None)).ok()
     }
     pub fn text_width(&self) -> f32 {
         self.tree().map_or(0.0, |t| t.root().abs_bounding_box().right())
