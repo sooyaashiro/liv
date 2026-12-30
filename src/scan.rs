@@ -17,6 +17,10 @@ pub enum Msg {
     /// Lo mismo, de algo que está a la vista o a punto.
     Near(u64, probe::Meta),
     Changed { upserts: Vec<(String, Item)>, removed: Vec<String> },
+    /// Rutas borradas o movidas que pueden ser carpetas: se va todo lo que hubiera dentro.
+    Gone(Vec<String>),
+    /// Repaso terminado: lo nuevo y lo quitado ya se avisó por el camino.
+    Done { secs: f32 },
     Rescan,
 }
 
@@ -138,20 +142,106 @@ fn item_named(name: Name, kind: Kind, md: &std::fs::Metadata) -> Item {
     }
 }
 
+/// Un disco: sus carpetas pendientes y lo que va saliendo.
 struct Walk {
-    q: Mutex<(Vec<String>, usize)>,
+    /// (carpeta, con sus subcarpetas) y cuántas hay a medias
+    q: Mutex<(Vec<(String, bool)>, usize)>,
     cv: Condvar,
     out: Mutex<Vec<(String, Vec<Item>)>>,
+    /// lo que no estaba en la biblioteca o ha cambiado
+    fresh: Mutex<Vec<(String, Item)>>,
     /// sin extensión clara: (carpeta, nombre, huella); se miran por dentro al final
     doubt: Mutex<Vec<(String, String, u64)>>,
+    left: AtomicUsize,
 }
 
-fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, known: &Library, no: &HashSet<u64>) {
+#[derive(Default)]
+struct Listing {
+    subs: Vec<String>,
+    items: Vec<Item>,
+    doubt: Vec<(String, u64)>,
+}
+
+/// Lee una carpeta. Lo ya conocido conserva lo que se averiguó de él.
+fn list(dir: &str, cfg: &ScanCfg, known: &Library, no: &HashSet<u64>) -> Listing {
+    let mut l = Listing::default();
+    let Ok(rd) = std::fs::read_dir(if dir.ends_with(':') { format!("{dir}\\") } else { dir.to_string() }) else { return l };
+    for e in rd.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if t.is_dir() {
+            if !cfg.system {
+                if skip_dir(name) {
+                    continue;
+                }
+                if e.metadata().map_or(false, |m| m.file_attributes() & 6 != 0) {
+                    continue; // oculta o de sistema
+                }
+            }
+            let p = join(dir, name);
+            if !hidden(cfg, &p) {
+                l.subs.push(p);
+            }
+        } else if t.is_file() {
+            let k = kind_of(name);
+            if k.is_none() && !doubtful(name) {
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            let k = match k {
+                Some(k) => k,
+                None => {
+                    if md.file_size() < 8192 || md.file_attributes() & 0x0040_0000 != 0 {
+                        continue;
+                    }
+                    let ph = path_hash(dir, name);
+                    let key = media_key(ph, md.file_size(), ft(md.last_write_time()));
+                    if let Some(o) = same_file(known, ph, &md) {
+                        remember_kind(ph, o.kind);
+                        o.kind
+                    } else {
+                        if !no.contains(&key) {
+                            l.doubt.push((name.to_string(), key));
+                        }
+                        continue;
+                    }
+                }
+            };
+            if md.file_size() == 0 || (k == Kind::Photo && md.file_size() < min_bytes(name, cfg.min_kb)) {
+                continue;
+            }
+            // lo ya conocido conserva su nombre guardado y lo que se averiguó de él
+            let ph = path_hash(dir, name);
+            l.items.push(match known.by_hash(ph).map(|i| &known.items[i as usize]).filter(|o| *o.name == *name) {
+                Some(o) if o.size == md.file_size() && o.mtime == ft(md.last_write_time()) => Item { kind: k, cloud: md.file_attributes() & 0x0040_0000 != 0, ..o.clone() },
+                Some(o) => item_named(o.name, k, &md),
+                None => make_item(name, k, &md),
+            });
+        }
+    }
+    l
+}
+
+/// Lo que comparten los hilos de un repaso.
+struct Pass<'a> {
+    cfg: &'a ScanCfg,
+    stop: &'a AtomicBool,
+    found: &'a AtomicUsize,
+    known: &'a Library,
+    no: &'a HashSet<u64>,
+    /// qué se ha vuelto a ver de la biblioteca; lo que falte al acabar un disco ya no existe
+    seen: &'a [AtomicBool],
+    dirs: &'a HashSet<String>,
+    first: bool,
+}
+
+fn walk_worker(w: &Walk, x: &Pass) {
     loop {
-        let dir = {
+        let (dir, deep) = {
             let mut g = w.q.lock().unwrap();
             loop {
-                if stop.load(Relaxed) {
+                if x.stop.load(Relaxed) {
                     return;
                 }
                 if let Some(d) = g.0.pop() {
@@ -165,74 +255,77 @@ fn walk_worker(w: &Walk, cfg: &ScanCfg, stop: &AtomicBool, found: &AtomicUsize, 
                 g = w.cv.wait(g).unwrap();
             }
         };
-        let mut subs = vec![];
-        let mut items = vec![];
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let Ok(t) = e.file_type() else { continue };
-                let name = e.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if t.is_dir() {
-                    if !cfg.system {
-                        if skip_dir(name) {
-                            continue;
-                        }
-                        if e.metadata().map_or(false, |m| m.file_attributes() & 6 != 0) {
-                            continue; // oculta o de sistema
-                        }
-                    }
-                    let p = join(&dir, name);
-                    if !hidden(cfg, &p) {
-                        subs.push(p);
-                    }
-                } else if t.is_file() {
-                    let k = kind_of(name);
-                    if k.is_none() && !doubtful(name) {
-                        continue;
-                    }
-                    let Ok(md) = e.metadata() else { continue };
-                    let k = match k {
-                        Some(k) => k,
-                        None => {
-                            if md.file_size() < 8192 || md.file_attributes() & 0x0040_0000 != 0 {
-                                continue;
-                            }
-                            let ph = path_hash(&dir, name);
-                            let key = media_key(ph, md.file_size(), ft(md.last_write_time()));
-                            if let Some(o) = same_file(known, ph, &md) {
-                                remember_kind(ph, o.kind);
-                                o.kind
-                            } else {
-                                if !no.contains(&key) {
-                                    w.doubt.lock().unwrap().push((dir.clone(), name.to_string(), key));
-                                }
-                                continue;
-                            }
-                        }
-                    };
-                    if md.file_size() == 0 || (k == Kind::Photo && md.file_size() < min_bytes(name, cfg.min_kb)) {
-                        continue;
-                    }
-                    // lo ya conocido conserva su nombre guardado y lo que se averiguó de él
-                    let ph = path_hash(&dir, name);
-                    items.push(match known.by_hash(ph).map(|i| &known.items[i as usize]).filter(|o| *o.name == *name) {
-                        Some(o) if o.size == md.file_size() && o.mtime == ft(md.last_write_time()) => Item { kind: k, cloud: md.file_attributes() & 0x0040_0000 != 0, ..o.clone() },
-                        Some(o) => item_named(o.name, k, &md),
-                        None => make_item(name, k, &md),
-                    });
-                }
+        let l = list(&dir, x.cfg, x.known, x.no);
+        if deep {
+            x.found.fetch_add(l.items.len(), Relaxed);
+            if !l.doubt.is_empty() {
+                w.doubt.lock().unwrap().extend(l.doubt.into_iter().map(|(n, k)| (dir.clone(), n, k)));
             }
         }
-        if !items.is_empty() {
-            found.fetch_add(items.len(), Relaxed);
-            w.out.lock().unwrap().push((dir, items));
+        if x.first {
+            if !l.items.is_empty() {
+                w.out.lock().unwrap().push((dir, l.items));
+            }
+        } else {
+            let mut new = vec![];
+            for it in l.items {
+                let old = x.known.by_hash(path_hash(&dir, &it.name));
+                if let Some(i) = old {
+                    x.seen[i as usize].store(true, Relaxed);
+                }
+                if old.map(|i| &x.known.items[i as usize]).map_or(true, |o| !same_item(o, &it)) {
+                    new.push((dir.clone(), it));
+                }
+            }
+            if !new.is_empty() {
+                w.fresh.lock().unwrap().append(&mut new);
+            }
         }
         let mut g = w.q.lock().unwrap();
-        g.0.extend(subs);
+        // en las que se miran antes de tiempo sólo se entra a lo que sea nuevo: el resto ya llegará
+        g.0.extend(l.subs.into_iter().filter(|s| deep || !x.dirs.contains(&s.to_ascii_lowercase())).map(|s| (s, true)));
         g.1 -= 1;
         drop(g);
         w.cv.notify_all();
     }
+}
+
+/// El mismo archivo, sin cambios que se vean en la carpeta.
+pub fn same_item(a: &Item, b: &Item) -> bool {
+    a.size == b.size && a.mtime == b.mtime && a.kind == b.kind && a.cloud == b.cloud && *a.name == *b.name
+}
+
+/// Carpetas de la biblioteca y todas las que las contienen, en minúsculas.
+fn all_dirs(l: &Library) -> HashSet<String> {
+    let mut v = HashSet::new();
+    for d in &l.dirs {
+        let mut d = d.trim_end_matches('\\').to_ascii_lowercase();
+        while v.insert(d.clone()) {
+            match d.rfind('\\') {
+                Some(i) => d.truncate(i),
+                None => break,
+            }
+        }
+    }
+    v
+}
+
+/// Las carpetas con archivos más recientes de cada disco: es donde suele aparecer lo nuevo.
+fn hot_dirs(l: &Library, per_disk: usize) -> Vec<String> {
+    let mut at = vec![i64::MIN; l.dirs.len()];
+    for i in &l.items {
+        let a = &mut at[i.dir as usize];
+        *a = i.mtime.max(*a);
+    }
+    let mut v: Vec<usize> = (0..at.len()).filter(|i| at[*i] > i64::MIN).collect();
+    v.sort_by_key(|i| std::cmp::Reverse(at[*i]));
+    let mut n: HashMap<u8, usize> = HashMap::new();
+    v.retain(|i| {
+        let c = n.entry(l.dirs[*i].bytes().next().unwrap_or(0).to_ascii_uppercase()).or_default();
+        *c += 1;
+        *c <= per_disk
+    });
+    v.into_iter().map(|i| l.dirs[i].to_string()).collect()
 }
 
 fn same_file<'a>(l: &'a Library, h: u64, md: &std::fs::Metadata) -> Option<&'a Item> {
@@ -266,7 +359,8 @@ impl Scanner {
     }
 
     /// Explora todo. `old` aporta los metadatos ya conocidos; con biblioteca vacía va mostrando avances.
-    pub fn start(&self, cfg: ScanCfg, old: &Library) {
+    /// Con biblioteca, avisa de lo nuevo según aparece, empezando por `near` y las carpetas con actividad reciente.
+    pub fn start(&self, cfg: ScanCfg, old: &Library, near: Vec<String>) {
         let ep = self.epoch.fetch_add(1, SeqCst) + 1;
         let known = old.clone();
         let first = known.items.is_empty();
@@ -285,64 +379,114 @@ impl Scanner {
             let mut no: HashSet<u64> = std::fs::read(&no_file).map(|b| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()).unwrap_or_default();
             let stop = AtomicBool::new(false);
             // un grupo de hilos por disco: un disco lento no frena a los demás
-            let mut groups: HashMap<char, Vec<String>> = HashMap::new();
+            let mut groups: HashMap<char, Vec<(String, bool)>> = HashMap::new();
+            let disk = |r: &str| r.chars().next().unwrap_or('C').to_ascii_uppercase();
             let roots = if cfg.roots.is_empty() { drives().into_iter().map(|d| d.0).collect() } else { cfg.roots.clone() };
             for r in roots {
-                groups.entry(r.chars().next().unwrap_or('C').to_ascii_uppercase()).or_default().push(r);
+                groups.entry(disk(&r)).or_default().push((r, true));
             }
-            let walks: Vec<Walk> = groups
-                .into_values()
-                .map(|r| Walk { q: Mutex::new((r, 0)), cv: Condvar::new(), out: Default::default(), doubt: Default::default() })
-                .collect();
-            let left = AtomicUsize::new(walks.len() * 5);
+            let dirs = all_dirs(&known);
+            // la cola se vacía por el final: lo que corre más prisa va lo último
+            let mut soon = HashSet::new();
+            let soon: Vec<String> = near.into_iter().chain(hot_dirs(&known, 150)).filter(|d| soon.insert(d.to_ascii_lowercase())).collect();
+            for d in soon.into_iter().rev() {
+                if accepts(&cfg, &join(&d, "x")) {
+                    if let Some(g) = groups.get_mut(&disk(&d)) {
+                        g.push((d, false));
+                    }
+                }
+            }
+            const HANDS: usize = 5;
+            let (letters, walks): (Vec<char>, Vec<Walk>) = groups
+                .into_iter()
+                .map(|(c, r)| (c, Walk { q: Mutex::new((r, 0)), cv: Condvar::new(), out: Default::default(), fresh: Default::default(), doubt: Default::default(), left: AtomicUsize::new(HANDS) }))
+                .unzip();
+            let seen: Vec<AtomicBool> = known.items.iter().map(|_| AtomicBool::new(false)).collect();
+            let pass = Pass { cfg: &cfg, stop: &stop, found: &found, known: &known, no: &no, seen: &seen, dirs: &dirs, first };
             let mut parts: Vec<(String, Vec<Item>)> = vec![];
+            let mut jobs: Vec<Job> = vec![];
+            let mut job = |d: &str, i: &Item| {
+                if !i.probed && !i.cloud && (i.kind == Kind::Photo || i.w == 0) {
+                    jobs.push((path_hash(d, &i.name), join(d, &i.name), i.kind == Kind::Video));
+                }
+            };
+            // lo que estaba en la biblioteca y no se ha vuelto a ver
+            let lost = |of: &dyn Fn(char) -> bool| -> Vec<String> {
+                (0..known.items.len()).filter(|&i| !seen[i].load(Relaxed) && of(disk(known.dir(i as u32)))).map(|i| known.path(i as u32)).collect()
+            };
             std::thread::scope(|s| {
                 for w in &walks {
-                    for _ in 0..5 {
+                    for _ in 0..HANDS {
                         s.spawn(|| {
-                            walk_worker(w, &cfg, &stop, &found, &known, &no);
-                            left.fetch_sub(1, SeqCst);
+                            walk_worker(w, &pass);
+                            w.left.fetch_sub(1, SeqCst);
                         });
                     }
                 }
                 let mut last = Instant::now();
                 let mut wait = Duration::from_millis(250);
-                while left.load(SeqCst) > 0 {
+                let mut over = vec![false; walks.len()];
+                while over.iter().any(|o| !o) {
                     std::thread::sleep(Duration::from_millis(15));
                     if epoch.load(SeqCst) != ep {
                         stop.store(true, SeqCst);
                         walks.iter().for_each(|w| w.cv.notify_all());
-                    } else if first && last.elapsed() > wait {
+                    }
+                    let mut gone = vec![];
+                    let mut end = false;
+                    for (k, w) in walks.iter().enumerate() {
+                        if !over[k] && w.left.load(SeqCst) == 0 {
+                            over[k] = true;
+                            end = true;
+                            if !stop.load(SeqCst) && !first {
+                                gone.append(&mut lost(&|c| c == letters[k]));
+                            }
+                        }
+                    }
+                    if stop.load(SeqCst) || !(end || last.elapsed() > wait) {
+                        continue;
+                    }
+                    if first {
                         walks.iter().for_each(|w| parts.append(&mut w.out.lock().unwrap()));
-                        if !parts.is_empty() {
+                        if !parts.is_empty() && over.iter().any(|o| !o) {
                             let _ = tx.send(Msg::Library { lib: build(&parts), done: false, secs: 0.0 });
                             wake();
                         }
-                        last = Instant::now();
-                        wait = (wait * 2).min(Duration::from_secs(3));
+                    } else {
+                        let up: Vec<(String, Item)> = walks.iter().flat_map(|w| std::mem::take(&mut *w.fresh.lock().unwrap())).collect();
+                        up.iter().for_each(|(d, i)| job(d, i));
+                        if !up.is_empty() || !gone.is_empty() {
+                            let _ = tx.send(Msg::Changed { upserts: up, removed: gone });
+                            wake();
+                        }
                     }
+                    last = Instant::now();
+                    wait = (wait * 2).min(Duration::from_secs(if first { 3 } else { 1 }));
                 }
             });
             if epoch.load(SeqCst) != ep {
                 return;
             }
-            walks.iter().for_each(|w| parts.append(&mut w.out.lock().unwrap()));
-            parts.sort_by(|a, b| a.0.cmp(&b.0));
-            drop(known);
-            let lib = build(&parts);
-            drop(parts);
+            let secs = t0.elapsed().as_secs_f32();
+            if first {
+                walks.iter().for_each(|w| parts.append(&mut w.out.lock().unwrap()));
+                parts.sort_by(|a, b| a.0.cmp(&b.0));
+                let lib = build(&parts);
+                drop(parts);
+                lib.items.iter().for_each(|i| job(&lib.dirs[i.dir as usize], i));
+                let _ = tx.send(Msg::Library { lib, done: true, secs });
+            } else {
+                // discos que ya no están o que se quitaron de los ajustes
+                let gone = lost(&|c| !letters.contains(&c));
+                if !gone.is_empty() {
+                    let _ = tx.send(Msg::Changed { upserts: vec![], removed: gone });
+                }
+                known.items.iter().zip(&seen).filter(|(_, s)| s.load(Relaxed)).for_each(|(i, _)| job(&known.dirs[i.dir as usize], i));
+                let _ = tx.send(Msg::Done { secs });
+            }
             running.store(false, SeqCst);
-            let jobs: Vec<Job> = lib
-                .items
-                .iter()
-                .filter(|i| !i.probed && !i.cloud && (i.kind == Kind::Photo || i.w == 0))
-                .map(|i| {
-                    let d = &lib.dirs[i.dir as usize];
-                    (path_hash(d, &i.name), join(d, &i.name), i.kind == Kind::Video)
-                })
-                .collect();
-            let _ = tx.send(Msg::Library { lib, done: true, secs: t0.elapsed().as_secs_f32() });
             wake();
+            drop((seen, dirs, known));
             // los dudosos, cada disco por su lado
             let bad = Mutex::new(vec![]);
             std::thread::scope(|s| {
@@ -469,24 +613,40 @@ fn probe_all(jobs: Vec<Job>, tx: &Sender<Msg>, wake: &(dyn Fn() + Send + Sync), 
     });
 }
 
+enum Seen {
+    File(String),
+    /// Ni foto ni video por su nombre: puede ser una carpeta.
+    Other(String),
+    Lost,
+}
+
 /// Vigila los discos y agrupa los cambios.
 pub fn watch(cfg: Arc<Mutex<ScanCfg>>, tx: Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>) {
     use notify::{EventKind, RecursiveMode, Watcher};
     std::thread::spawn(move || {
-        let (etx, erx) = std::sync::mpsc::channel::<(String, bool)>();
+        let (etx, erx) = std::sync::mpsc::channel::<Seen>();
         let c2 = cfg.clone();
         let mut w = match notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
             let Ok(e) = r else { return };
-            if matches!(e.kind, EventKind::Access(_)) {
+            if e.need_rescan() {
+                let _ = etx.send(Seen::Lost); // hubo tantos cambios a la vez que Windows no los contó todos
                 return;
             }
+            use notify::event::{ModifyKind::Name, RenameMode};
+            let (came, left) = match e.kind {
+                EventKind::Access(_) => return,
+                EventKind::Create(_) => (true, false),
+                EventKind::Remove(_) => (false, true),
+                EventKind::Modify(Name(RenameMode::From)) => (false, true),
+                EventKind::Modify(Name(RenameMode::To)) => (true, false),
+                EventKind::Modify(Name(_)) => (true, true),
+                _ => (false, false),
+            };
             for p in e.paths {
                 let Some(s) = p.to_str() else { continue };
-                let (_, name) = split_path(s);
-                let media = kind_of(name).is_some();
-                let dirlike = !media && !name.contains('.') && matches!(e.kind, EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)));
-                if (media || dirlike) && accepts(&c2.lock().unwrap(), s) {
-                    let _ = etx.send((s.to_owned(), dirlike));
+                let media = kind_of(split_path(s).1).is_some();
+                if (media || came || left) && accepts(&c2.lock().unwrap(), s) {
+                    let _ = etx.send(if media { Seen::File(s.to_owned()) } else { Seen::Other(s.to_owned()) });
                 }
             }
         }) {
@@ -500,25 +660,60 @@ pub fn watch(cfg: Arc<Mutex<ScanCfg>>, tx: Sender<Msg>, wake: Arc<dyn Fn() + Sen
             for r in &watching{if !next.contains(r){let _=w.unwatch(Path::new(r));}}
             for r in &next{if !watching.contains(r){let _=w.watch(Path::new(r),RecursiveMode::Recursive);}}
             watching=next;
-            let (p,d)=match erx.recv_timeout(Duration::from_secs(3)){
+            let ev=match erx.recv_timeout(Duration::from_secs(3)){
                 Ok(ev)=>ev, Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>break
             };
-            let mut set = HashSet::new();
-            let mut rescan = false;
+            let (mut set, mut other, mut rescan) = (HashSet::new(), HashSet::new(), false);
             let t0 = Instant::now();
-            let mut push = |p: String, d: bool| {
-                if d {
-                    // carpeta movida o borrada (o un archivo sin extensión, que se ignora)
-                    rescan |= !Path::new(&p).is_file();
-                } else {
-                    set.insert(p);
-                }
+            let mut push = |e: Seen| match e {
+                Seen::File(p) => drop(set.insert(p)),
+                Seen::Other(p) => drop(other.insert(p)),
+                Seen::Lost => rescan = true,
             };
-            push(p, d);
-            while t0.elapsed() < Duration::from_secs(8) {
-                match erx.recv_timeout(Duration::from_millis(600)) {
-                    Ok((p, d)) => push(p, d),
+            push(ev);
+            while t0.elapsed() < Duration::from_millis(1500) {
+                match erx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(e) => push(e),
                     Err(_) => break,
+                }
+            }
+            // sin extensión de foto o video: sólo importa si es una carpeta que llega o que se va
+            let (mut came, mut gone) = (vec![], vec![]);
+            for p in other {
+                match std::fs::metadata(&p) {
+                    Ok(m) if m.is_dir() => {
+                        // «skip_dir» de la propia carpeta: accepts sólo mira las que la contienen
+                        if accepts(&cfg.lock().unwrap(), &join(&p, "x")) {
+                            came.push(p);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => gone.push(p),
+                }
+            }
+            if !gone.is_empty() {
+                let _ = tx.send(Msg::Gone(gone));
+            }
+            let c = cfg.lock().unwrap().clone();
+            let (none, no) = (Library::default(), HashSet::new());
+            let mut n = 0;
+            while let Some(d) = came.pop() {
+                let l = list(&d, &c, &none, &no);
+                came.extend(l.subs);
+                let up: Vec<_> = l
+                    .items
+                    .into_iter()
+                    .map(|mut i| {
+                        n += 1;
+                        if n < 400 && i.kind == Kind::Photo && !i.cloud {
+                            probe::probe(Path::new(&join(&d, &i.name)), &i.name).apply(&mut i);
+                        }
+                        (d.clone(), i)
+                    })
+                    .collect();
+                if !up.is_empty() {
+                    let _ = tx.send(Msg::Changed { upserts: up, removed: vec![] });
+                    wake();
                 }
             }
             let (min, mut up, mut rm) = (cfg.lock().unwrap().min_kb, vec![], vec![]);
@@ -558,6 +753,60 @@ fn min_bytes(name: &str, kb: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Un repaso con biblioteca previa avisa de lo nuevo y de lo que falta, y no toca lo demás.
+    #[test]
+    fn repaso_por_cambios() {
+        let base = std::env::temp_dir().join(format!("liv-repaso-{}", std::process::id()));
+        let b = base.to_str().unwrap().to_string();
+        let put = |p: &str, n: usize| {
+            let f = base.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, vec![7u8; n]).unwrap();
+        };
+        put("a\\1.mp4", 9000);
+        put("a\\2.mp4", 9000);
+        put("b.c\\d\\3.mp4", 9000);
+        let cfg = ScanCfg { roots: vec![b.clone()], system: true, ..Default::default() };
+        let run = |lib: &mut Library| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            Scanner::new(tx, Arc::new(|| ())).start(cfg.clone(), lib, vec![]);
+            let (mut up, mut rm) = (vec![], vec![]);
+            while let Ok(m) = rx.recv_timeout(Duration::from_secs(20)) {
+                match m {
+                    Msg::Library { lib: l, done, .. } => {
+                        *lib = l;
+                        if done { break }
+                    }
+                    Msg::Changed { upserts, removed } => {
+                        for (d, i) in upserts { up.push(i.name.to_string()); lib.upsert(&d, i); }
+                        for p in removed { rm.push(p.clone()); lib.remove(&p); }
+                    }
+                    Msg::Done { .. } => break,
+                    _ => {}
+                }
+            }
+            up.sort();
+            up.dedup();
+            (up, rm)
+        };
+        let mut lib = Library::default();
+        run(&mut lib);
+        assert_eq!(lib.items.len(), 3);
+        assert_eq!(run(&mut lib), (vec![], vec![]));
+        put("a\\4.mp4", 9000);
+        put("nueva\\x\\5.mp4", 9000);
+        put("a\\1.mp4", 9500);
+        std::fs::remove_dir_all(base.join("b.c")).unwrap();
+        let (up, rm) = run(&mut lib);
+        assert_eq!(up, ["1.mp4", "4.mp4", "5.mp4"]);
+        assert_eq!(rm, [format!("{b}\\b.c\\d\\3.mp4")]);
+        assert_eq!(lib.items.len(), 4);
+        assert_eq!(run(&mut lib), (vec![], vec![]));
+        assert_eq!(lib.remove_under(&[format!("{b}\\nueva")]), 1);
+        assert_eq!(lib.remove_under(&[format!("{b}\\a\\4"), "Z:\\no".into()]), 0);
+        assert_eq!(lib.items.len(), 3);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
     #[test]
     fn filtros() {
         let mut c = ScanCfg::default();

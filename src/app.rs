@@ -52,6 +52,8 @@ pub enum Act {
     GoFolder,
     /// Ver una carpeta con todo lo de sus subcarpetas
     Flat,
+    /// Al revés: sus carpetas, aunque esté puesto «Todo junto»
+    Folders,
     SelectAll,
     Rescan,
     Sort(u8),
@@ -199,6 +201,8 @@ pub struct App {
     no_glass: bool,
     pub max_tex: usize,
     pub pip: Option<Vec2>,
+    /// queda pendiente otro repaso de los discos
+    again: bool,
     pub scan_secs: f32,
     pub viewer_name: String,
     demo: Option<Demo>,
@@ -333,6 +337,7 @@ impl App {
             no_glass: false,
             max_tex,
             pip: None,
+            again: false,
             scan_secs: 0.0,
             viewer_name: String::new(),
             demo,
@@ -405,7 +410,7 @@ impl App {
             self.boot -= 1;
             ctx.request_repaint();
             if self.boot == 0 {
-                self.scanner.start(self.cfg.lock().unwrap().clone(), &self.lib);
+                self.scanner.start(self.cfg.lock().unwrap().clone(), &self.lib, vec![]);
                 let c = ctx.clone();
                 scan::watch(self.cfg.clone(), self.tx.clone(), Arc::new(move || c.request_repaint()));
                 self.ensure_player(ctx);
@@ -464,15 +469,45 @@ impl App {
                     }
                 }
                 Msg::Changed { upserts, removed } => {
+                    let mut n = 0;
                     for (d, it) in upserts {
+                        // repetido: no se pierde lo que ya se midió
+                        let old = self.lib.by_hash(path_hash(&d, &it.name)).map(|i| &self.lib.items[i as usize]);
+                        if old.map_or(false, |o| scan::same_item(o, &it) && (o.probed || !it.probed)) {
+                            continue;
+                        }
                         self.lib.upsert(&d, it);
+                        n += 1;
                     }
                     for p in removed {
-                        self.lib.remove(&p);
+                        n += self.lib.remove(&p) as usize;
                     }
-                    self.dirty = true;
-                    self.touch();
+                    if n > 0 {
+                        eprintln!("cambios: {n} a los {:.0} ms", self.t0.elapsed().as_secs_f64() * 1e3);
+                        self.near.forget();
+                        self.dirty = true;
+                        self.touch();
+                    }
                 }
+                Msg::Gone(v) => {
+                    let n = self.lib.remove_under(&v);
+                    if n > 0 {
+                        eprintln!("carpetas que ya no están: {n} archivos menos a los {:.0} ms", self.t0.elapsed().as_secs_f64() * 1e3);
+                        self.dirty = true;
+                        self.touch();
+                    }
+                }
+                Msg::Done { secs } => {
+                    self.scan_secs = secs;
+                    let s = format!("exploración: {} elementos en {secs:.2} s", self.lib.items.len());
+                    eprintln!("{s}");
+                    anota(&s);
+                    if std::mem::take(&mut self.again) {
+                        self.rescan();
+                    }
+                }
+                // no se corta un repaso a medias para empezar otro: se hace al acabar
+                Msg::Rescan if self.scanner.running.load(std::sync::atomic::Ordering::SeqCst) => self.again = true,
                 Msg::Rescan => self.rescan(),
             }
         }
@@ -529,7 +564,13 @@ impl App {
             let mut c = self.cfg.lock().unwrap();
             if std::env::var_os("LIV_RAICES").is_none(){c.roots=self.set.roots.clone();}
             (c.hidden, c.system, c.min_kb) = (self.set.hidden.clone(), self.set.system, self.set.min_kb);
-            self.scanner.start(c.clone(), &self.lib);
+            // primero lo que se está mirando
+            let near = match &self.source {
+                Source::Browse(d) if !d.is_empty() => vec![d.clone()],
+                Source::Dir(d) => self.lib.dirs.iter().filter(|x| scan::under(x, d)).take(400).map(|x| x.to_string()).collect(),
+                _ => vec![],
+            };
+            self.scanner.start(c.clone(), &self.lib, near);
         }
     }
 
@@ -659,7 +700,13 @@ impl App {
                     std::cmp::Reverse((y, if k == 2 { 0 } else { m }, if k == 1 { d } else { 0 }))
                 });
             }
-            3 => v.sort_by_key(|i| g(i).dir),
+            3 => {
+                let mut o: Vec<u32> = (0..lib.dirs.len() as u32).collect();
+                o.sort_by(|a, b| lib.dirs[*a as usize].cmp(&lib.dirs[*b as usize]));
+                let mut at = vec![0u32; o.len()];
+                o.iter().enumerate().for_each(|(n, d)| at[*d as usize] = n as u32);
+                v.sort_by_key(|i| at[g(i).dir as usize])
+            }
             5 => v.sort_by_cached_key(|i| ext_of(&g(i).name).to_ascii_lowercase()),
             6 => v.sort_by_key(|i| lib.dirs[g(i).dir as usize].bytes().next().map(|b| b.to_ascii_uppercase())),
             _ => {}
@@ -785,11 +832,30 @@ impl App {
     }
 
     fn go(&mut self, s: Source) {
+        let s = match s {
+            Source::Browse(d) if self.set.flat && !albums::shallow(&d) => Source::Dir(d),
+            s => s,
+        };
+        self.jump(s);
+    }
+    fn jump(&mut self, s: Source) {
         if s != self.source {
             self.future.clear();
             self.history.push((std::mem::replace(&mut self.source, s), self.target));
             self.reset_view();
         }
+    }
+    /// Cambia entre carpeta por carpeta y todo junto, sin moverse del sitio.
+    fn toggle_flat(&mut self) {
+        let on = !(self.set.flat || matches!(self.source, Source::Dir(_)));
+        self.set.flat = on;
+        self.set.save();
+        self.source = match std::mem::replace(&mut self.source, Source::All) {
+            Source::Browse(d) if on && !albums::shallow(&d) => Source::Dir(d),
+            Source::Dir(d) if !on => Source::Browse(d),
+            s => s,
+        };
+        self.reset_view();
     }
     /// Un paso atrás: cierra lo que esté encima (menú, ventana, visor) o vuelve al sitio anterior.
     fn back(&mut self, ctx: &Context) {
@@ -944,6 +1010,11 @@ impl App {
             Act::Flat => {
                 if let Some(d) = on.into_iter().next() {
                     self.go(Source::Dir(d));
+                }
+            }
+            Act::Folders => {
+                if let Some(d) = on.into_iter().next() {
+                    self.jump(Source::Browse(d));
                 }
             }
             Act::SelectAll => self.sel = self.lay_ids.iter().copied().collect(),
@@ -1360,17 +1431,14 @@ impl App {
                 self.open_menu(ui.ctx(), pos2(q.right() - 210.0, q.bottom() + 6.0), v, vec![]);
             }
         }
-        // todo junto o por subcarpetas
-        let flat = match &self.source {
-            Source::Browse(d) if !d.is_empty() => Some((false, d.clone())),
-            Source::Dir(d) => Some((true, d.clone())),
-            _ => None,
-        };
-        if let Some((on, d)) = flat {
-            let q = put(34.0);
-            if ibtn(ui, &th, q, "junto", ic::FLAT, if on { "Volver a ver por carpetas" } else { "Ver todo junto, incluidas las subcarpetas" }, Btn { active: on, ..Default::default() }).clicked() {
-                self.source = if on { Source::Browse(d) } else { Source::Dir(d) };
-                self.reset_view();
+        // sin subcarpetas: se eligen las primeras carpetas y dentro sale todo junto
+        if matches!(self.source, Source::Albums | Source::Browse(_) | Source::Dir(_)) {
+            let on = self.set.flat || matches!(self.source, Source::Dir(_));
+            let tip = if on { "Volver a ver carpeta por carpeta (J)" } else { "Todo junto: al entrar en una carpeta se ve todo lo que tiene, sin subcarpetas (J)" };
+            let q = put(if wide { width(ui, "Todo junto") } else { 34.0 });
+            let hit = if wide { tbtn(ui, &th, q.min, 32.0, "junto", ic::FLAT, "Todo junto", Btn { active: on, ..Default::default() }).0 } else { ibtn(ui, &th, q, "junto", ic::FLAT, tip, Btn { active: on, ..Default::default() }) };
+            if (if wide { hit.on_hover_text(tip) } else { hit }).clicked() {
+                self.toggle_flat();
             }
         }
         // qué se muestra
@@ -2039,6 +2107,9 @@ impl App {
         if ctrl && k(Key::A) {
             self.act(&ctx, Act::SelectAll, vec![]);
         }
+        if !ctrl && k(Key::J) && matches!(self.source, Source::Albums | Source::Browse(_) | Source::Dir(_)) {
+            self.toggle_flat();
+        }
         if !ctrl && k(Key::I) {
             self.set.info = !self.set.info;
         }
@@ -2563,6 +2634,7 @@ impl App {
             ("M4 · M5 del ratón, Alt + ← →", "Atrás · adelante"),
             ("Ctrl + F", "Buscar"),
             ("L", "Favorito"),
+            ("J", "En carpetas y álbumes: todo junto o carpeta por carpeta"),
             ("F · doble clic", "Pantalla completa"),
             ("Clic fuera de la foto · Esc", "Volver un paso atrás"),
             ("Espacio", "Reproducir o pausar · presentación de fotos"),

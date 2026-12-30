@@ -276,7 +276,9 @@ impl Library {
             self.items[i as usize] = item;
             return;
         }
-        let d = match self.dirs.iter().position(|d| d.eq_ignore_ascii_case(dir)) {
+        // suelen llegar seguidos los de una misma carpeta
+        let near = self.items.last().map(|i| i.dir as usize).filter(|&d| self.dirs[d].eq_ignore_ascii_case(dir));
+        let d = match near.or_else(|| self.dirs.iter().position(|d| d.eq_ignore_ascii_case(dir))) {
             Some(d) => d as u32,
             None => {
                 self.dirs.push(dir.into());
@@ -294,6 +296,32 @@ impl Library {
 
     pub fn remove(&mut self, path: &str) -> bool {
         self.remove_hash(hash_full(path))
+    }
+    /// Quita todo lo que haya bajo esas carpetas. Devuelve cuántos eran.
+    pub fn remove_under(&mut self, gone: &[String]) -> usize {
+        let low = |d: &str| d.trim_end_matches('\\').to_ascii_lowercase();
+        let gone: std::collections::HashSet<String> = gone.iter().map(|d| low(d)).collect();
+        let of = par(self.dirs.len(), |r| {
+            r.map(|i| {
+                let mut d = low(&self.dirs[i]);
+                loop {
+                    if gone.contains(&d) {
+                        return true;
+                    }
+                    match d.rfind('\\') {
+                        Some(i) => d.truncate(i),
+                        None => return false,
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+        })
+        .concat();
+        if !of.contains(&true) {
+            return 0;
+        }
+        let v: Vec<u64> = (0..self.items.len() as u32).filter(|&i| of[self.items[i as usize].dir as usize]).map(|i| self.hash_of(i)).collect();
+        v.iter().filter(|h| self.remove_hash(**h)).count()
     }
     fn remove_hash(&mut self, h: u64) -> bool {
         let Some(i) = self.by_hash(h) else { return false };

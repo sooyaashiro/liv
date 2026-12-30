@@ -1,4 +1,4 @@
-# Liv 0.3.8 · Guía de la actualización
+# Liv 0.3.9 · Guía de la actualización
 
 ## Motor de video propio
 
@@ -27,6 +27,8 @@ En Ajustes → Atajos se pueden reasignar las tres teclas de función. Si eliges
 ## Biblioteca
 
 Combina nombres, carpetas y fechas con filtros. Por ejemplo, escribe **tipo:video seg:30 maxseg:300 ancho:1920** para buscar vídeos de 30 segundos a 5 minutos con al menos 1920 píxeles de anchura. También puedes usar **tipo:foto**, **mb:5**, **alto:1080** o **ext:png**. Las dimensiones y duraciones dependen de los metadatos disponibles. Escribe la consulta y abre Ajustes → Biblioteca → Guardar búsqueda como álbum. Abre el álbum desde ese mismo panel para repetir la búsqueda sobre toda la biblioteca actual.
+
+En Carpetas y Álbumes, **Todo junto** (tecla J) enseña sólo las primeras carpetas; al entrar en una se ve todo lo que contiene, sin subcarpetas. Púlsalo otra vez para volver a ir carpeta por carpeta. Con el modo puesto, el clic derecho sobre una carpeta ofrece **Ver sus carpetas**, útil en copias de seguridad grandes.
 
 En Biblioteca puedes limitar las carpetas y discos de origen. Una lista vacía vuelve a la exploración general. Al ocultar carpetas o cambiar de origen espera a que termine la exploración. Las carpetas .private, .hidden, .trash y .recycle se omiten de forma predeterminada. Incluir carpetas del sistema y ocultas amplía ese alcance.
 

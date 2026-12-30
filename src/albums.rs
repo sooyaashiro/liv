@@ -142,6 +142,26 @@ pub fn dir_name(d: &str) -> String {
     if n.is_empty() || n.ends_with(':') { crate::scan::drive_name(d.chars().next().unwrap_or('?')) } else { n.into() }
 }
 
+/// Niveles que sólo sirven para elegir por dónde entrar: los discos y la carpeta de la persona.
+pub fn shallow(d: &str) -> bool {
+    let d = norm(d);
+    let is = |x: Option<&str>| x.map_or(false, |x| d.eq_ignore_ascii_case(norm(x)));
+    let home = std::env::var("USERPROFILE").ok();
+    d.len() <= 2 || is(home.as_deref()) || is(home.as_deref().map(|h| split_path(h).0))
+}
+
+/// La primera carpeta que hay que enseñar para llegar a `d`, partiendo del disco.
+fn entry(d: &str) -> &str {
+    let mut from = 0;
+    loop {
+        let end = d[from..].find('\\').map_or(d.len(), |i| from + i);
+        if end == d.len() || !shallow(&d[..end]) {
+            return &d[..end];
+        }
+        from = end + 1;
+    }
+}
+
 pub const CARD_GAP: f32 = 16.0;
 
 impl App {
@@ -256,12 +276,18 @@ impl App {
                 self.cards = v;
                 // y cada carpeta con contenido propio, disco por disco
                 let mut by: std::collections::BTreeMap<char, Vec<Card>> = Default::default();
+                // «Todo junto»: sólo las primeras, cada una con todo lo de dentro
+                let mut whole: std::collections::BTreeMap<String, (String, Agg)> = Default::default();
                 for (i, a) in dirs.into_iter().enumerate().filter(|(_, a)| a.n > 0) {
                     let d = norm(&lib.dirs[i]);
-                    if !words.is_empty() && !hit(d) {
+                    let top = if self.set.flat { entry(d) } else { d };
+                    if !words.is_empty() && !hit(top) {
                         continue;
                     }
-                    by.entry(d.chars().next().unwrap_or('?').to_ascii_uppercase()).or_default().push(card(dir_name(d), a.what(), split_path(d).0.to_string(), "", a, Source::Browse(d.into()), Some(d.into())));
+                    whole.entry(top.to_ascii_lowercase()).or_insert_with(|| (top.to_string(), Agg::default())).1.merge(&a);
+                }
+                for (d, a) in whole.into_values() {
+                    by.entry(d.chars().next().unwrap_or('?').to_ascii_uppercase()).or_default().push(card(dir_name(&d), a.what(), split_path(&d).0.to_string(), "", a, Source::Browse(d.clone()), Some(d)));
                 }
                 for (c, mut v) in by {
                     Self::sort_cards(&mut v, self.set.sort, self.set.desc);
@@ -434,7 +460,7 @@ impl App {
         }
         if let Some((d, p)) = menu {
             let v = vec![
-                mi(ic::ALL, "Ver todo, con subcarpetas", "", Act::Flat),
+                if self.set.flat { mi(ic::FOLDER, "Ver sus carpetas", "", Act::Folders) } else { mi(ic::ALL, "Ver todo, con subcarpetas", "", Act::Flat) },
                 mi(ic::FOLDER_OPEN, "Mostrar en el Explorador", "", Act::Reveal),
                 mi(ic::LINK, "Copiar ruta", "", Act::CopyPath),
                 sep(),
@@ -538,5 +564,21 @@ mod tests {
         let mut v = vec!["Foto 10", "foto 2", "Ánima", "Foto 1"];
         v.sort_by_cached_key(|s| natural(s));
         assert_eq!(v, ["Ánima", "Foto 1", "foto 2", "Foto 10"]);
+    }
+}
+
+#[cfg(test)]
+mod tests_junto {
+    use super::*;
+    #[test]
+    fn primeras_carpetas() {
+        let home = std::env::var("USERPROFILE").unwrap();
+        assert!(shallow("") && shallow("D:") && shallow("D:\\") && shallow(&home));
+        assert!(!shallow("D:\\Fotos") && !shallow(&format!("{home}\\Pictures")));
+        assert_eq!(entry("D:\\Fotos\\2020\\enero"), "D:\\Fotos");
+        assert_eq!(entry("D:"), "D:");
+        let p = format!("{home}\\Pictures");
+        assert_eq!(entry(&format!("{p}\\a\\b")), p);
+        assert_eq!(entry(&home), home);
     }
 }

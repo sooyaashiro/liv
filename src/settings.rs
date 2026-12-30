@@ -21,6 +21,8 @@ pub struct Settings {
     pub sort: u8,   // 0 fecha, 1 nombre, 2 tamaño, 3 duración, 4 resolución
     pub desc: bool,
     pub sidebar: bool,
+    /// al entrar en una carpeta, todo lo de dentro junto y sin subcarpetas
+    pub flat: bool,
     pub info: bool,
     pub favorites: BTreeSet<String>,
     pub hidden: Vec<String>,
@@ -70,6 +72,7 @@ impl Default for Settings {
             sort: 0,
             desc: true,
             sidebar: true,
+            flat: false,
             info: false,
             favorites: Default::default(),
             hidden: vec![],
